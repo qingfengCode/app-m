@@ -6,8 +6,8 @@ mod windows_impl {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        SetInformationJobObject,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
 
     pub struct JobObject {
@@ -64,13 +64,16 @@ mod windows_impl {
         fn drop(&mut self) {
             unsafe {
                 let h = *self.handle.lock().unwrap();
-                if h != std::ptr::null_mut() {
+                if !h.is_null() {
                     CloseHandle(h);
                 }
             }
         }
     }
 
+    // SAFETY: 结构体内只有一个由 Mutex 保护的 Windows 内核句柄。
+    // 句柄本身是进程级的不透明值，跨线程传递与共享访问都由 Mutex 串行化，
+    // 且 Drop 时才会 CloseHandle，因此 Send / Sync 是安全的。
     unsafe impl Send for JobObject {}
     unsafe impl Sync for JobObject {}
 }

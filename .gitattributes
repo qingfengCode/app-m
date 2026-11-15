@@ -1,0 +1,23 @@
+# 仓库内文本统一使用 LF，避免不同编辑器/系统产生整文件级别的假 diff。
+# 需要 CRLF 的项目请在本地配置 core.autocrlf，不要改这里的约定。
+* text=auto eol=lf
+
+# 二进制资源：禁止换行符转换与文本 diff
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.icns binary
+*.webp binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.eot binary
+*.exe binary
+*.dll binary
+*.msi binary
+*.pdb binary
+*.pyc binary
+*.dmp binary

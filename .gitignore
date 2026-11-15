@@ -36,3 +36,7 @@ probe_sysinfo*
 # Rust / Tauri (src-tauri)
 src-tauri/target/
 src-tauri/gen/schemas
+
+# Python 构建脚本的字节码缓存
+__pycache__/
+*.pyc

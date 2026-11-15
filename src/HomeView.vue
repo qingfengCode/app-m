@@ -2,15 +2,18 @@
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { ElMessage, ElMessageBox, ElNotification } from 'element-plus'
-import { Refresh, Plus, VideoPlay, SwitchButton, Search, Download, Upload, Sunny, Moon, Monitor, Grid, List, SetUp } from '@element-plus/icons-vue'
+import { Refresh, Plus, VideoPlay, SwitchButton, Search, Download, Upload, Sunny, Moon, Monitor, Grid, List, SetUp, Cpu, Odometer, Box, Operation } from '@element-plus/icons-vue'
 import AppCard from './components/AppCard.vue'
 import AppListItem from './components/AppListItem.vue'
 import AppFormDialog from './components/AppFormDialog.vue'
 import ToolKit from './components/ToolKit.vue'
-import type { AppInstance, AppType, CommandResult, SystemInfo } from './App'
+import type { AppInstance, AppType, CommandResult, HealthInfo, SystemInfo } from './types/app'
+
+const appVersion = __APP_VERSION__
 
 const apps = ref<AppInstance[]>([])
-const loading = ref(false)
+const initializing = ref(true)
+const manualLoading = ref(false)
 const dialogVisible = ref(false)
 const editingApp = ref<AppInstance | null>(null)
 const copySource = ref<AppInstance | null>(null)
@@ -21,9 +24,14 @@ const groupFilter = ref('all')
 const typeFilter = ref<'all' | AppType>('all')
 const groups = ref<string[]>([])
 const systemInfo = ref<SystemInfo | null>(null)
-const isDark = ref(false)
+const healthStates = ref<Record<string, HealthInfo>>({})
+type PendingAction = 'start' | 'stop' | 'restart'
+const pendingActions = ref<Record<string, PendingAction>>({})
+const batchLoading = ref<'start' | 'stop' | null>(null)
+const isDark = ref(document.documentElement.classList.contains('dark'))
 const lastRefreshTime = ref('')
 const viewMode = ref<'grid' | 'list'>('list')
+const searchRef = ref<{ focus: () => void } | null>(null)
 let refreshTimer: ReturnType<typeof setTimeout> | null = null
 let disposed = false
 
@@ -61,6 +69,18 @@ const filteredApps = computed(() => {
 const runningCount = computed(() => apps.value.filter((a) => a.running).length)
 const stoppedCount = computed(() => apps.value.filter((a) => !a.running).length)
 
+const statusOptions = computed(() => [
+  { value: 'all' as const, label: '全部', count: apps.value.length },
+  { value: 'running' as const, label: '运行中', count: runningCount.value },
+  { value: 'stopped' as const, label: '已停止', count: stoppedCount.value },
+])
+
+function usageColor(value: number): string {
+  if (value >= 90) return 'var(--el-color-danger)'
+  if (value >= 70) return 'var(--el-color-warning)'
+  return 'var(--el-color-success)'
+}
+
 function toggleTheme() {
   isDark.value = !isDark.value
   document.documentElement.classList.toggle('dark', isDark.value)
@@ -68,11 +88,8 @@ function toggleTheme() {
 }
 
 function initTheme() {
-  const saved = localStorage.getItem('app-manager-theme')
-  if (saved === 'dark') {
-    isDark.value = true
-    document.documentElement.classList.add('dark')
-  }
+  // index.html 会在挂载前先应用主题，这里只做状态同步
+  isDark.value = document.documentElement.classList.contains('dark')
   const savedView = localStorage.getItem('app-manager-view')
   if (savedView === 'grid' || savedView === 'list') {
     viewMode.value = savedView
@@ -100,6 +117,13 @@ function restoreFilters() {
   }
 }
 
+function clearFilters() {
+  searchText.value = ''
+  statusFilter.value = 'all'
+  groupFilter.value = 'all'
+  typeFilter.value = 'all'
+}
+
 watch([searchText, statusFilter, groupFilter, typeFilter], () => {
   localStorage.setItem(FILTERS_KEY, JSON.stringify({
     searchText: searchText.value,
@@ -115,6 +139,14 @@ async function fetchGroups() {
     const res = await invoke<CommandResult<string[]>>('get_groups')
     if (res.code === 0 && res.data) {
       groups.value = res.data
+      // 筛选条件是从 localStorage 恢复的：所选分组已经不存在时（分组的应用被删除、
+      // 或改了分组名）必须复位，否则列表永远为空且下拉框已消失、无法自行恢复
+      if (
+        groupFilter.value !== 'all' &&
+        !groups.value.includes(groupFilter.value)
+      ) {
+        groupFilter.value = 'all'
+      }
     }
   } catch (e) {
     console.error('获取分组失败', e)
@@ -145,6 +177,17 @@ async function fetchSystemInfo() {
   }
 }
 
+async function fetchHealthStates() {
+  try {
+    const res = await invoke<CommandResult<Record<string, HealthInfo>>>('get_health_states')
+    if (res.code === 0 && res.data) {
+      healthStates.value = res.data
+    }
+  } catch (e) {
+    console.error('获取健康状态失败', e)
+  }
+}
+
 async function fetchApps() {
   try {
     const res = await invoke<CommandResult<AppInstance[]>>('list_apps')
@@ -165,8 +208,8 @@ function updateRefreshTime() {
   })
 }
 
-async function refreshApps() {
-  loading.value = true
+async function refreshApps(manual = false) {
+  if (manual) manualLoading.value = true
   try {
     const res = await invoke<CommandResult<AppInstance[]>>('refresh_all')
     if (res.code === 0 && res.data) {
@@ -174,7 +217,9 @@ async function refreshApps() {
       apps.value = res.data
       const nowRunning = new Set(apps.value.filter(a => a.running).map(a => a.config.id))
       const exited = apps.value.filter(a => prevRunning.has(a.config.id) && !nowRunning.has(a.config.id))
-      if (exited.length > 0) {
+      // 窗口不可见时由后端发系统通知（见 Rust 侧 refresh_state），
+      // 这里只在界面可见时提示，避免同一件事收到两条通知
+      if (exited.length > 0 && !document.hidden) {
         const details = exited.map(a => {
           const reason = a.exit_reason ? ` (${a.exit_reason})` : ''
           return `${a.config.name}${reason}`
@@ -191,13 +236,15 @@ async function refreshApps() {
   } catch (e) {
     console.error('刷新失败', e)
   } finally {
-    loading.value = false
+    if (manual) manualLoading.value = false
   }
 }
 
 // ---- 拖拽排序 ----
+type DropPosition = 'before' | 'after'
 const dragId = ref<string | null>(null)
 const dropId = ref<string | null>(null)
+const dropPosition = ref<DropPosition>('before')
 
 function handleDragStart(id: string) {
   dragId.value = id
@@ -206,30 +253,40 @@ function handleDragStart(id: string) {
 function handleDragEnd() {
   dragId.value = null
   dropId.value = null
+  dropPosition.value = 'before'
 }
 
-function handleDragEnter(id: string) {
-  if (dragId.value && dragId.value !== id) {
-    dropId.value = id
+function handleDragEnter(id: string, position: DropPosition = 'before') {
+  if (!dragId.value) return
+  if (dragId.value === id) {
+    dropId.value = null
+    return
   }
+  dropId.value = id
+  dropPosition.value = position
 }
 
 async function handleReorder(targetId: string) {
   const dragged = dragId.value
+  const position = dropPosition.value
   dragId.value = null
   dropId.value = null
+  dropPosition.value = 'before'
   if (!dragged || dragged === targetId) return
   const list = [...apps.value]
   const fromIdx = list.findIndex(a => a.config.id === dragged)
-  const toIdx = list.findIndex(a => a.config.id === targetId)
-  if (fromIdx < 0 || toIdx < 0) return
+  if (fromIdx < 0) return
   const [moved] = list.splice(fromIdx, 1)
-  const insertAt = toIdx
+  const targetIdx = list.findIndex(a => a.config.id === targetId)
+  if (targetIdx < 0) return
+  const insertAt = position === 'after' ? targetIdx + 1 : targetIdx
   list.splice(insertAt, 0, moved)
   apps.value = list
   const orders: [string, number][] = list.map((a, i) => [a.config.id, i])
   try {
     await invoke<CommandResult<null>>('update_sort_order', { params: { orders } })
+    // 期间可能有轮询响应带着旧顺序回来，重新拉一次保证界面与后端一致
+    await refreshApps()
   } catch {
     ElMessage.error('保存排序失败')
     await refreshApps()
@@ -238,6 +295,8 @@ async function handleReorder(targetId: string) {
 // ---- 拖拽排序结束 ----
 
 async function handleStart(id: string) {
+  if (pendingActions.value[id]) return
+  pendingActions.value[id] = 'start'
   try {
     const res = await invoke<CommandResult<string>>('start_app', { id })
     if (res.code === 0) {
@@ -248,10 +307,26 @@ async function handleStart(id: string) {
     }
   } catch (e) {
     ElMessage.error('启动失败')
+  } finally {
+    delete pendingActions.value[id]
   }
 }
 
 async function handleStop(id: string, force: boolean = false) {
+  if (pendingActions.value[id]) return
+  if (force) {
+    const app = apps.value.find(a => a.config.id === id)
+    try {
+      await ElMessageBox.confirm(
+        `确定强制结束「${app?.config.name ?? '该应用'}」吗？未保存的数据可能会丢失。`,
+        '强制关闭',
+        { confirmButtonText: '强制关闭', cancelButtonText: '取消', type: 'warning' }
+      )
+    } catch {
+      return
+    }
+  }
+  pendingActions.value[id] = 'stop'
   try {
     const res = await invoke<CommandResult<null>>('stop_app', { id, force })
     if (res.code === 0) {
@@ -262,10 +337,14 @@ async function handleStop(id: string, force: boolean = false) {
     }
   } catch (e) {
     ElMessage.error('关闭失败')
+  } finally {
+    delete pendingActions.value[id]
   }
 }
 
 async function handleRestart(id: string) {
+  if (pendingActions.value[id]) return
+  pendingActions.value[id] = 'restart'
   try {
     const res = await invoke<CommandResult<string>>('restart_app', { id })
     if (res.code === 0) {
@@ -276,6 +355,8 @@ async function handleRestart(id: string) {
     }
   } catch (e) {
     ElMessage.error('重启失败')
+  } finally {
+    delete pendingActions.value[id]
   }
 }
 
@@ -304,6 +385,8 @@ async function handleDelete(app: AppInstance) {
 }
 
 async function handleStartAll() {
+  if (batchLoading.value) return
+  batchLoading.value = 'start'
   try {
     const res = await invoke<CommandResult<string[]>>('start_all_apps')
     if (res.code === 0 && res.data) {
@@ -314,6 +397,8 @@ async function handleStartAll() {
     }
   } catch (e) {
     ElMessage.error('批量启动失败')
+  } finally {
+    batchLoading.value = null
   }
 }
 
@@ -327,6 +412,8 @@ async function handleStopAll() {
   } catch {
     return // cancelled
   }
+  if (batchLoading.value) return
+  batchLoading.value = 'stop'
   try {
     const res = await invoke<CommandResult<string[]>>('stop_all_apps')
     if (res.code === 0 && res.data) {
@@ -337,6 +424,8 @@ async function handleStopAll() {
     }
   } catch (e) {
     ElMessage.error('批量关闭失败')
+  } finally {
+    batchLoading.value = null
   }
 }
 
@@ -361,8 +450,11 @@ async function handleExport() {
       const a = document.createElement('a')
       a.href = url
       a.download = `app-manager-backup-${new Date().toISOString().slice(0, 10)}.json`
+      document.body.appendChild(a)
       a.click()
-      URL.revokeObjectURL(url)
+      a.remove()
+      // 立即 revoke 会在下载任务解析 blob URL 之前就失效，导致下载被取消
+      setTimeout(() => URL.revokeObjectURL(url), 10000)
       ElMessage.success('导出成功')
     }
   } catch (e) {
@@ -382,7 +474,8 @@ async function handleImport() {
       const res = await invoke<CommandResult<number>>('import_config', { json: text })
       if (res.code === 0) {
         ElMessage.success(`导入成功，新增 ${res.data} 个应用`)
-        await loadFromDisk()
+        // 只从内存状态刷新：load_apps 会重新读磁盘并覆盖运行期状态
+        // （曾导致运行中的静态服务器被标成已停止、手动停止标记被清掉）
         await fetchApps()
         await fetchGroups()
       } else {
@@ -420,31 +513,54 @@ async function handleDialogSuccess() {
   await fetchGroups()
 }
 
+function handleGlobalKeydown(event: KeyboardEvent) {
+  if (!event.ctrlKey && !event.metaKey) return
+  const key = event.key.toLowerCase()
+  if (key === 'k') {
+    event.preventDefault()
+    searchRef.value?.focus()
+  } else if (key === 'r') {
+    event.preventDefault()
+    refreshApps(true)
+  }
+}
+
 // 递归 setTimeout 轮询：上一次刷新完成后再调度下一次，避免慢请求重叠堆积
 async function scheduleRefresh() {
   if (disposed) return
   refreshTimer = setTimeout(async () => {
     await refreshApps()
     await fetchSystemInfo()
+    await fetchHealthStates()
     scheduleRefresh()
   }, 3000)
 }
 
 onMounted(async () => {
   disposed = false
+  window.addEventListener('keydown', handleGlobalKeydown)
   initTheme()
   restoreFilters()
-  await loadFromDisk()
-  await handleAutoStartApps()
-  await refreshApps()
-  await fetchSystemInfo()
-  await fetchGroups()
+  try {
+    await loadFromDisk()
+    await refreshApps()
+    await fetchSystemInfo()
+    await fetchHealthStates()
+    await fetchGroups()
+  } finally {
+    initializing.value = false
+  }
 
+  // 轮询先跑起来：批量自启动可能因为就绪探测等待很久，
+  // 若等它完成再开始刷新，界面会长时间停在旧状态
   scheduleRefresh()
+
+  handleAutoStartApps().catch(e => console.error('自动启动失败', e))
 })
 
 onUnmounted(() => {
   disposed = true
+  window.removeEventListener('keydown', handleGlobalKeydown)
   if (refreshTimer) {
     clearTimeout(refreshTimer)
     refreshTimer = null
@@ -457,43 +573,53 @@ onUnmounted(() => {
     <header class="page-header">
       <div class="header-brand">
         <div class="brand-icon">
-          <el-icon :size="22"><Monitor /></el-icon>
+          <el-icon :size="17"><Monitor /></el-icon>
         </div>
         <div class="brand-text">
-          <h1>app-manage</h1>
-          <span class="brand-sub">管理你的应用与服务</span>
+          <h1>App-M</h1>
+          <span class="brand-sub">应用与服务管理器</span>
         </div>
       </div>
       <div class="header-actions">
         <div class="action-group">
-          <el-tooltip content="切换主题">
-            <button class="icon-action" @click="toggleTheme">
-              <el-icon :size="18"><Sunny v-if="isDark" /><Moon v-else /></el-icon>
+          <el-tooltip content="切换主题" placement="bottom" :show-after="400">
+            <button class="icon-action" aria-label="切换主题" @click="toggleTheme">
+              <el-icon :size="16"><Sunny v-if="isDark" /><Moon v-else /></el-icon>
             </button>
           </el-tooltip>
-          <el-tooltip content="导出配置">
-            <button class="icon-action" @click="handleExport">
-              <el-icon :size="18"><Download /></el-icon>
+          <el-dropdown trigger="click">
+            <button class="icon-action" title="配置导入导出" aria-label="配置导入导出">
+              <el-icon :size="16"><Operation /></el-icon>
+            </button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item @click="handleExport">
+                  <el-icon><Download /></el-icon> 导出配置
+                </el-dropdown-item>
+                <el-dropdown-item @click="handleImport">
+                  <el-icon><Upload /></el-icon> 导入配置
+                </el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
+          <el-tooltip content="刷新" placement="bottom" :show-after="400">
+            <button
+              class="icon-action"
+              :class="{ spinning: manualLoading }"
+              aria-label="刷新"
+              @click="refreshApps(true)"
+            >
+              <el-icon :size="16"><Refresh /></el-icon>
             </button>
           </el-tooltip>
-          <el-tooltip content="导入配置">
-            <button class="icon-action" @click="handleImport">
-              <el-icon :size="18"><Upload /></el-icon>
+          <el-tooltip :content="viewMode === 'list' ? '卡片视图' : '列表视图'" placement="bottom" :show-after="400">
+            <button class="icon-action" :aria-label="viewMode === 'list' ? '卡片视图' : '列表视图'" @click="toggleView">
+              <el-icon :size="16"><Grid v-if="viewMode === 'list'" /><List v-else /></el-icon>
             </button>
           </el-tooltip>
-          <el-tooltip content="刷新">
-            <button class="icon-action" :class="{ spinning: loading }" @click="refreshApps">
-              <el-icon :size="18"><Refresh /></el-icon>
-            </button>
-          </el-tooltip>
-          <el-tooltip :content="viewMode === 'list' ? '卡片视图' : '列表视图'">
-            <button class="icon-action" @click="toggleView">
-              <el-icon :size="18"><Grid v-if="viewMode === 'list'" /><List v-else /></el-icon>
-            </button>
-          </el-tooltip>
-          <el-tooltip content="系统工具箱">
-            <button class="icon-action" @click="toolKitVisible = true">
-              <el-icon :size="18"><SetUp /></el-icon>
+          <el-tooltip content="系统工具箱" placement="bottom" :show-after="400">
+            <button class="icon-action" aria-label="系统工具箱" @click="toolKitVisible = true">
+              <el-icon :size="16"><SetUp /></el-icon>
             </button>
           </el-tooltip>
         </div>
@@ -506,49 +632,40 @@ onUnmounted(() => {
 
     <section class="system-bar" v-if="systemInfo">
       <div class="sys-card">
-        <div class="sys-icon cpu">⚡</div>
+        <div class="sys-icon">
+          <el-icon :size="15"><Cpu /></el-icon>
+        </div>
         <div class="sys-detail">
-          <div class="sys-title">CPU</div>
+          <div class="sys-head">
+            <span class="sys-title">CPU</span>
+            <span class="sys-value tnum">{{ Math.round(systemInfo.cpu_usage) }}%</span>
+          </div>
           <el-progress
             :percentage="Math.min(systemInfo.cpu_usage, 100)"
-            :stroke-width="6"
+            :stroke-width="4"
             :show-text="false"
-            :color="systemInfo.cpu_usage > 80 ? '#ef4444' : systemInfo.cpu_usage > 50 ? '#f59e0b' : '#22c55e'"
-            style="width: 100%"
+            :color="usageColor(systemInfo.cpu_usage)"
           />
         </div>
-        <div class="sys-value">{{ systemInfo.cpu_usage }}%</div>
       </div>
       <div class="sys-sep" />
       <div class="sys-card">
-        <div class="sys-icon mem">💾</div>
-        <div class="sys-detail">
-          <div class="sys-title">内存</div>
-          <el-progress
-            :percentage="systemInfo.memory_usage_percent"
-            :stroke-width="6"
-            :show-text="false"
-            :color="systemInfo.memory_usage_percent > 80 ? '#ef4444' : systemInfo.memory_usage_percent > 50 ? '#f59e0b' : '#3b82f6'"
-            style="width: 100%"
-          />
+        <div class="sys-icon">
+          <el-icon :size="15"><Odometer /></el-icon>
         </div>
-        <div class="sys-value">{{ systemInfo.used_memory_gb }} / {{ systemInfo.total_memory_gb }} GB</div>
-      </div>
-      <div class="sys-sep" />
-      <div class="sys-card compact">
-        <div class="app-counts">
-          <div class="count-item">
-            <span class="count-num">{{ apps.length }}</span>
-            <span class="count-label">总计</span>
+        <div class="sys-detail">
+          <div class="sys-head">
+            <span class="sys-title">内存</span>
+            <span class="sys-value tnum">
+              {{ systemInfo.used_memory_gb.toFixed(1) }} / {{ systemInfo.total_memory_gb.toFixed(0) }} GB
+            </span>
           </div>
-          <div class="count-item active">
-            <span class="count-num">{{ runningCount }}</span>
-            <span class="count-label">运行</span>
-          </div>
-          <div class="count-item" v-if="stoppedCount > 0">
-            <span class="count-num">{{ stoppedCount }}</span>
-            <span class="count-label">停止</span>
-          </div>
+          <el-progress
+            :percentage="Math.min(systemInfo.memory_usage_percent, 100)"
+            :stroke-width="4"
+            :show-text="false"
+            :color="usageColor(systemInfo.memory_usage_percent)"
+          />
         </div>
       </div>
     </section>
@@ -556,32 +673,38 @@ onUnmounted(() => {
     <section class="toolbar">
       <div class="toolbar-left">
         <el-input
+          ref="searchRef"
           v-model="searchText"
-          placeholder="搜索应用..."
+          placeholder="搜索应用…"
           :prefix-icon="Search"
           clearable
           class="search-input"
-          size="default"
+          aria-keyshortcuts="Control+K"
+          title="搜索应用（Ctrl+K）"
         />
-        <div class="filter-group">
-          <el-radio-group v-model="statusFilter" size="small">
-            <el-radio-button value="all">全部</el-radio-button>
-            <el-radio-button value="running">运行中</el-radio-button>
-            <el-radio-button value="stopped">已停止</el-radio-button>
-          </el-radio-group>
-          <el-radio-group v-model="typeFilter" size="small">
-            <el-radio-button value="all">所有类型</el-radio-button>
-            <el-radio-button value="Command">命令</el-radio-button>
-            <el-radio-button value="StaticServer">静态</el-radio-button>
-          </el-radio-group>
+        <div class="segmented status-filter" role="group" aria-label="运行状态筛选">
+          <button
+            v-for="opt in statusOptions"
+            :key="opt.value"
+            type="button"
+            :class="{ active: statusFilter === opt.value }"
+            @click="statusFilter = opt.value"
+          >
+            {{ opt.label }}<span class="seg-count tnum">{{ opt.count }}</span>
+          </button>
         </div>
+        <el-select v-model="typeFilter" class="type-select" aria-label="应用类型筛选">
+          <el-option label="所有类型" value="all" />
+          <el-option label="命令" value="Command" />
+          <el-option label="静态" value="StaticServer" />
+        </el-select>
         <el-select
           v-if="groups.length > 0"
           v-model="groupFilter"
           placeholder="分组"
           clearable
-          size="small"
           class="group-select"
+          aria-label="分组筛选"
           @clear="groupFilter = 'all'"
         >
           <el-option label="全部分组" value="all" />
@@ -589,22 +712,35 @@ onUnmounted(() => {
         </el-select>
       </div>
       <div class="toolbar-right">
-        <el-button size="small" @click="handleStartAll" :disabled="stoppedCount === 0">
+        <el-button title="全部启动" aria-label="全部启动" :loading="batchLoading === 'start'" @click="handleStartAll" :disabled="stoppedCount === 0 || batchLoading !== null">
           <el-icon><VideoPlay /></el-icon> 全部启动
         </el-button>
-        <el-button size="small" type="danger" plain @click="handleStopAll" :disabled="runningCount === 0">
+        <el-button title="全部关闭" aria-label="全部关闭" type="danger" plain :loading="batchLoading === 'stop'" @click="handleStopAll" :disabled="runningCount === 0 || batchLoading !== null">
           <el-icon><SwitchButton /></el-icon> 全部关闭
         </el-button>
       </div>
     </section>
 
-    <section class="app-grid" v-if="filteredApps.length > 0 && viewMode === 'grid'">
+    <section class="skeleton-list" v-if="initializing" aria-hidden="true">
+      <div v-for="n in 5" :key="n" class="skeleton-row">
+        <span class="skeleton-dot" />
+        <span class="skeleton-line w-name" />
+        <span class="skeleton-line w-cmd" />
+        <span class="skeleton-line w-metrics" />
+        <span class="skeleton-line w-actions" />
+      </div>
+    </section>
+
+    <section class="app-grid" v-else-if="filteredApps.length > 0 && viewMode === 'grid'">
       <AppCard
         v-for="app in filteredApps"
         :key="app.config.id"
         :app="app"
         :dragging="dragId === app.config.id"
         :drop-target="dropId === app.config.id && dragId !== null && dragId !== app.config.id"
+        :drop-position="dropId === app.config.id && dragId !== null && dragId !== app.config.id ? dropPosition : null"
+        :health="healthStates[app.config.id] || null"
+        :pending-action="pendingActions[app.config.id] || null"
         @start="handleStart"
         @stop="handleStop"
         @restart="handleRestart"
@@ -618,13 +754,23 @@ onUnmounted(() => {
       />
     </section>
 
-    <section class="app-list" v-else-if="filteredApps.length > 0 && viewMode === 'list'">
+    <section class="app-list" v-else-if="filteredApps.length > 0">
+      <div class="list-header">
+        <span />
+        <span>应用</span>
+        <span class="lh-cmd">命令 / 目录</span>
+        <span>运行指标</span>
+        <span class="lh-actions">操作</span>
+      </div>
       <AppListItem
         v-for="app in filteredApps"
         :key="app.config.id"
         :app="app"
         :dragging="dragId === app.config.id"
         :drop-target="dropId === app.config.id && dragId !== null && dragId !== app.config.id"
+        :drop-position="dropId === app.config.id && dragId !== null && dragId !== app.config.id ? dropPosition : null"
+        :health="healthStates[app.config.id] || null"
+        :pending-action="pendingActions[app.config.id] || null"
         @start="handleStart"
         @stop="handleStop"
         @restart="handleRestart"
@@ -640,10 +786,12 @@ onUnmounted(() => {
 
     <section class="empty-state" v-else-if="apps.length === 0">
       <div class="empty-content">
-        <div class="empty-icon">📦</div>
+        <div class="empty-icon">
+          <el-icon :size="26"><Box /></el-icon>
+        </div>
         <h3>还没有添加应用</h3>
-        <p>点击下方按钮添加你的第一个应用</p>
-        <button class="add-btn large" @click="handleAdd">
+        <p>把常用的启动命令收进来，一处启动、监控和管理。</p>
+        <button class="add-btn" @click="handleAdd">
           <el-icon><Plus /></el-icon>
           <span>添加应用</span>
         </button>
@@ -651,16 +799,26 @@ onUnmounted(() => {
     </section>
 
     <section class="empty-state" v-else>
-      <el-empty description="没有匹配的应用" :image-size="80" />
+      <div class="empty-content">
+        <div class="empty-icon">
+          <el-icon :size="24"><Search /></el-icon>
+        </div>
+        <h3>没有匹配的应用</h3>
+        <p>调整关键词或筛选条件后再试。</p>
+        <button class="ghost-btn" @click="clearFilters">清除筛选</button>
+      </div>
     </section>
 
-    <footer class="status-bar" v-if="lastRefreshTime">
-      <span class="status-text">app-manage v1.0</span>
-      <span class="status-dot" />
+    <footer class="status-bar">
+      <span class="status-text">App-M v{{ appVersion }}</span>
+      <span class="status-dot" :class="{ on: runningCount > 0 }" />
       <span class="status-text">{{ runningCount }} 运行 · {{ stoppedCount }} 停止</span>
       <span class="status-spacer" />
-      <span class="status-text muted">刷新于 {{ lastRefreshTime }}</span>
+      <span class="status-text muted tnum">刷新于 {{ lastRefreshTime || '—' }}</span>
     </footer>
+    <span class="sr-only" role="status" aria-live="polite">
+      {{ runningCount }} 个应用运行中，{{ stoppedCount }} 个已停止
+    </span>
 
     <AppFormDialog
       v-model:visible="dialogVisible"
@@ -677,12 +835,12 @@ onUnmounted(() => {
 <style scoped lang="scss">
 .app-manager {
   height: 100%;
-  padding: 16px 20px;
-  box-sizing: border-box;
+  padding: 12px 16px;
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  gap: 10px;
+  gap: 8px;
+  background: var(--app-bg);
 }
 
 .page-header {
@@ -690,38 +848,46 @@ onUnmounted(() => {
   justify-content: space-between;
   align-items: center;
   flex-shrink: 0;
+  gap: 12px;
 }
 
 .header-brand {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 9px;
+  min-width: 0;
 
   .brand-icon {
-    width: 36px;
-    height: 36px;
-    background: linear-gradient(135deg, var(--el-color-primary) 0%, #6366f1 100%);
-    border-radius: 10px;
+    width: 30px;
+    height: 30px;
+    background: var(--el-color-primary);
+    border-radius: var(--radius-md);
     display: flex;
     align-items: center;
     justify-content: center;
     color: #fff;
-    box-shadow: 0 2px 8px rgba(64, 158, 255, 0.2);
+    flex-shrink: 0;
   }
 
   .brand-text {
+    min-width: 0;
+
     h1 {
       margin: 0;
-      font-size: 18px;
-      font-weight: 700;
-      color: var(--el-text-color-primary);
+      font-size: 16px;
+      font-weight: 650;
+      color: var(--text-1);
       line-height: 1.2;
+      letter-spacing: -0.01em;
     }
 
     .brand-sub {
+      display: block;
+      margin-top: 1px;
       font-size: 11px;
-      color: var(--el-text-color-placeholder);
-      font-weight: 400;
+      color: var(--text-3);
+      line-height: 1.3;
+      white-space: nowrap;
     }
   }
 }
@@ -730,42 +896,42 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
 }
 
 .action-group {
   display: flex;
   gap: 1px;
-  background: var(--el-bg-color);
-  border-radius: 8px;
   padding: 2px;
-  border: 1px solid var(--el-border-color-extra-light);
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
 }
 
 .icon-action {
   border: none;
   background: transparent;
   cursor: pointer;
-  width: 32px;
-  height: 32px;
-  border-radius: 6px;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-xs);
   display: flex;
   align-items: center;
   justify-content: center;
-  color: var(--el-text-color-secondary);
-  transition: all 0.2s;
+  color: var(--text-3);
+  transition: background 0.15s ease, color 0.15s ease;
 
   &:hover {
-    background: var(--el-fill-color-light);
-    color: var(--el-text-color-primary);
+    background: var(--surface-2);
+    color: var(--text-1);
   }
 
   &.spinning .el-icon {
-    animation: spin 1s linear infinite;
+    animation: app-spin 1s linear infinite;
   }
 }
 
-@keyframes spin {
-  from { transform: rotate(0deg); }
+@keyframes app-spin {
   to { transform: rotate(360deg); }
 }
 
@@ -774,116 +940,89 @@ onUnmounted(() => {
   cursor: pointer;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 5px;
-  font-size: 13px;
-  font-weight: 600;
-  padding: 6px 14px;
-  border-radius: 8px;
-  background: linear-gradient(135deg, var(--el-color-primary) 0%, #6366f1 100%);
+  height: 30px;
+  padding: 0 12px;
+  border-radius: var(--radius-sm);
+  background: var(--el-color-primary);
   color: #fff;
-  transition: all 0.25s;
+  font-size: 12.5px;
+  font-weight: 600;
   font-family: inherit;
-  box-shadow: 0 2px 6px rgba(64, 158, 255, 0.25);
+  transition: filter 0.15s ease;
 
   &:hover {
-    transform: translateY(-1px);
-    box-shadow: 0 4px 12px rgba(64, 158, 255, 0.35);
-  }
-
-  &.large {
-    padding: 10px 24px;
-    font-size: 14px;
-    border-radius: 10px;
+    filter: brightness(0.94);
   }
 }
 
 .system-bar {
   display: flex;
   align-items: center;
-  gap: 0;
-  padding: 0;
-  background: var(--el-bg-color);
-  border-radius: 10px;
-  border: 1px solid var(--el-border-color-extra-light);
+  background: var(--surface-1);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
   flex-shrink: 0;
   overflow: hidden;
 }
 
 .sys-card {
   flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 8px 14px;
-
-  &.compact { flex: 0 0 auto; }
+  gap: 9px;
+  padding: 6px 12px;
 
   .sys-icon {
-    font-size: 18px;
+    width: 26px;
+    height: 26px;
     flex-shrink: 0;
-    width: 32px;
-    height: 32px;
     display: flex;
     align-items: center;
     justify-content: center;
-    border-radius: 8px;
-
-    &.cpu { background: rgba(34, 197, 94, 0.08); }
-    &.mem { background: rgba(59, 130, 246, 0.08); }
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    color: var(--text-3);
   }
 
   .sys-detail {
     flex: 1;
-    min-width: 80px;
+    min-width: 0;
+  }
 
-    .sys-title {
-      font-size: 11px;
-      color: var(--el-text-color-placeholder);
-      font-weight: 500;
-      margin-bottom: 3px;
-    }
+  .sys-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 3px;
+  }
+
+  .sys-title {
+    font-size: 11px;
+    color: var(--text-3);
+    font-weight: 500;
+    white-space: nowrap;
   }
 
   .sys-value {
-    font-size: 12px;
-    font-family: 'SF Mono', 'Consolas', monospace;
+    font-size: 11px;
+    color: var(--text-2);
     font-weight: 600;
-    color: var(--el-text-color-regular);
     white-space: nowrap;
-    flex-shrink: 0;
   }
-}
 
-.app-counts {
-  display: flex;
-  gap: 12px;
-
-  .count-item {
-    text-align: center;
-
-    .count-num {
-      display: block;
-      font-size: 16px;
-      font-weight: 700;
-      font-family: 'SF Mono', 'Consolas', monospace;
-      color: var(--el-text-color-primary);
-      line-height: 1;
-    }
-
-    .count-label {
-      font-size: 10px;
-      color: var(--el-text-color-placeholder);
-      margin-top: 2px;
-    }
-
-    &.active .count-num { color: #22c55e; }
+  :deep(.el-progress-bar__outer) {
+    background: var(--surface-3);
   }
 }
 
 .sys-sep {
   width: 1px;
   align-self: stretch;
-  background: var(--el-border-color-extra-light);
+  background: var(--border-subtle);
   margin: 6px 0;
 }
 
@@ -893,13 +1032,14 @@ onUnmounted(() => {
   align-items: center;
   flex-shrink: 0;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 8px;
 
   .toolbar-left {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 8px;
     flex-wrap: wrap;
+    min-width: 0;
   }
 
   .toolbar-right {
@@ -907,38 +1047,127 @@ onUnmounted(() => {
     align-items: center;
     gap: 6px;
   }
+
+  :deep(.el-button) {
+    height: 30px;
+  }
 }
 
 .search-input {
-  width: 180px;
+  width: 200px;
 }
 
-.filter-group {
-  display: flex;
-  gap: 6px;
+.status-filter {
+  flex-shrink: 0;
+}
+
+.seg-count {
+  margin-left: 5px;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--text-3);
+}
+
+.segmented button.active .seg-count {
+  color: var(--text-3);
+}
+
+.type-select {
+  width: 110px;
 }
 
 .group-select {
-  width: 120px;
+  width: 124px;
 }
 
 .app-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
-  gap: 6px;
+  gap: 8px;
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
-  padding: 2px 0 8px;
+  padding: 0 0 8px;
   align-content: start;
 }
 
 .app-list {
+  --list-grid: 8px minmax(150px, 1.1fr) minmax(150px, 1.7fr) minmax(220px, 1.3fr) 112px;
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding: 2px 0 8px;
+  padding: 0 0 8px;
+}
+
+.list-header {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: grid;
+  grid-template-columns: var(--list-grid);
+  align-items: center;
+  gap: 12px;
+  height: 26px;
+  flex-shrink: 0;
+  padding: 0 10px;
+  background: var(--app-bg);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-3);
+  letter-spacing: 0.02em;
+}
+
+.lh-actions {
+  text-align: right;
+}
+
+.skeleton-list {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0 0 8px;
+  overflow: hidden;
+}
+
+.skeleton-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 38px;
+  padding: 0 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--surface-1);
+}
+
+.skeleton-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--surface-3);
+  flex-shrink: 0;
+}
+
+.skeleton-line {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--surface-3);
+  animation: skeleton-pulse 1.4s ease-in-out infinite;
+
+  &.w-name { width: 110px; }
+  &.w-cmd { flex: 1; max-width: 280px; }
+  &.w-metrics { width: 180px; }
+  &.w-actions { width: 76px; margin-left: auto; }
+}
+
+@keyframes skeleton-pulse {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
 }
 
 .empty-state {
@@ -946,57 +1175,124 @@ onUnmounted(() => {
   justify-content: center;
   align-items: center;
   flex: 1;
+  min-height: 0;
 }
 
 .empty-content {
   text-align: center;
-  padding: 30px;
+  padding: 24px;
+  max-width: 340px;
 
   .empty-icon {
-    font-size: 48px;
-    margin-bottom: 12px;
-    opacity: 0.5;
+    width: 52px;
+    height: 52px;
+    margin: 0 auto 12px;
+    border-radius: 14px;
+    background: var(--surface-2);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-3);
+    display: flex;
+    align-items: center;
+    justify-content: center;
   }
 
   h3 {
-    font-size: 16px;
+    font-size: 14px;
     font-weight: 600;
-    color: var(--el-text-color-primary);
-    margin-bottom: 4px;
+    color: var(--text-1);
+    margin: 0 0 4px;
   }
 
   p {
-    color: var(--el-text-color-placeholder);
-    margin-bottom: 16px;
-    font-size: 13px;
+    color: var(--text-3);
+    margin: 0 0 14px;
+    font-size: 12px;
+    line-height: 1.55;
+  }
+}
+
+.ghost-btn {
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--text-2);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  transition: background 0.15s ease, color 0.15s ease;
+
+  &:hover {
+    background: var(--surface-2);
+    color: var(--text-1);
   }
 }
 
 .status-bar {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 14px;
-  background: var(--el-bg-color);
-  border-radius: 8px;
-  border: 1px solid var(--el-border-color-extra-light);
+  gap: 8px;
+  height: 26px;
+  padding: 0 12px;
+  background: var(--surface-1);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
   flex-shrink: 0;
 
   .status-dot {
     width: 5px;
     height: 5px;
     border-radius: 50%;
-    background: #22c55e;
+    background: var(--text-4);
+    flex-shrink: 0;
+
+    &.on {
+      background: var(--el-color-success);
+      box-shadow: 0 0 4px var(--el-color-success-light-5);
+    }
   }
 
   .status-text {
     font-size: 11px;
-    color: var(--el-text-color-secondary);
+    color: var(--text-3);
     font-weight: 500;
+    white-space: nowrap;
 
-    &.muted { color: var(--el-text-color-placeholder); }
+    &.muted { color: var(--text-3); font-weight: 400; }
   }
 
   .status-spacer { flex: 1; }
+}
+
+@media (max-width: 1000px) {
+  .app-list {
+    --list-grid: 8px minmax(150px, 1.5fr) minmax(200px, 1.6fr) 108px;
+  }
+
+  .list-header .lh-cmd {
+    display: none;
+  }
+}
+
+@media (max-width: 940px) {
+  .toolbar-right :deep(.el-button) {
+    width: 30px;
+    padding: 0;
+  }
+
+  .toolbar-right :deep(.el-button > span) {
+    font-size: 0;
+  }
+
+  .toolbar-right :deep(.el-button .el-icon) {
+    font-size: 14px;
+  }
+}
+
+@media (max-width: 860px) {
+  .search-input { width: 160px; }
+  .type-select { width: 100px; }
+  .group-select { width: 110px; }
+
+  .brand-sub { display: none; }
 }
 </style>

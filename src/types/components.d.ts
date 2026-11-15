@@ -11,18 +11,16 @@ export {}
 /* prettier-ignore */
 declare module 'vue' {
   export interface GlobalComponents {
-    AppCard: typeof import('./src/components/AppCard.vue')['default']
-    AppFormDialog: typeof import('./src/components/AppFormDialog.vue')['default']
-    AppListItem: typeof import('./src/components/AppListItem.vue')['default']
-    AppLogDialog: typeof import('./src/components/AppLogDialog.vue')['default']
+    AppCard: typeof import('./../components/AppCard.vue')['default']
+    AppFormDialog: typeof import('./../components/AppFormDialog.vue')['default']
+    AppListItem: typeof import('./../components/AppListItem.vue')['default']
+    AppLogDialog: typeof import('./../components/AppLogDialog.vue')['default']
     ElButton: typeof import('element-plus/es')['ElButton']
     ElCheckbox: typeof import('element-plus/es')['ElCheckbox']
     ElDialog: typeof import('element-plus/es')['ElDialog']
-    ElDivider: typeof import('element-plus/es')['ElDivider']
     ElDropdown: typeof import('element-plus/es')['ElDropdown']
     ElDropdownItem: typeof import('element-plus/es')['ElDropdownItem']
     ElDropdownMenu: typeof import('element-plus/es')['ElDropdownMenu']
-    ElEmpty: typeof import('element-plus/es')['ElEmpty']
     ElForm: typeof import('element-plus/es')['ElForm']
     ElFormItem: typeof import('element-plus/es')['ElFormItem']
     ElIcon: typeof import('element-plus/es')['ElIcon']
@@ -39,8 +37,8 @@ declare module 'vue' {
     ElTabPane: typeof import('element-plus/es')['ElTabPane']
     ElTabs: typeof import('element-plus/es')['ElTabs']
     ElTooltip: typeof import('element-plus/es')['ElTooltip']
-    MonitorChart: typeof import('./src/components/MonitorChart.vue')['default']
-    ToolKit: typeof import('./src/components/ToolKit.vue')['default']
+    MonitorChart: typeof import('./../components/MonitorChart.vue')['default']
+    ToolKit: typeof import('./../components/ToolKit.vue')['default']
   }
   export interface GlobalDirectives {
     vLoading: typeof import('element-plus/es')['ElLoadingDirective']

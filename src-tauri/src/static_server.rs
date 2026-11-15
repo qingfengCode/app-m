@@ -1,9 +1,10 @@
 use crate::models::{ProxyRule, StaticServerConfig};
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     extract::ws::{Message as WsMessage, WebSocketUpgrade},
     extract::{FromRequestParts, Request, State as AxumState},
-    http::{Method, StatusCode, header},
+    http::{header, Method, StatusCode},
+    http::{HeaderMap, HeaderName},
     response::{IntoResponse, Response},
     routing::any,
     Router,
@@ -12,10 +13,10 @@ use futures_util::{SinkExt, StreamExt, TryStreamExt};
 use std::path::PathBuf;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame as TgCloseFrame;
 use tokio_tungstenite::tungstenite::Message as TgMessage;
-use tower_http::cors::CorsLayer;
 
 pub async fn start_static_server(
     config: &StaticServerConfig,
+    error_log_dir: std::path::PathBuf,
 ) -> Result<tokio::task::AbortHandle, String> {
     let port = config.port;
     let root_dir = config.root_dir.clone();
@@ -31,33 +32,48 @@ pub async fn start_static_server(
         return Err(format!("不是目录: {}", root_dir));
     }
 
-    let canonical_root = root.canonicalize().map_err(|e| format!("无法解析目录: {}", e))?;
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|e| format!("无法解析目录: {}", e))?;
 
     let server_state = ServerState {
         root_dir: canonical_root,
+        error_log_dir,
         spa_mode,
         index_file,
         proxy_rules,
         client: reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(300))
             .connect_timeout(std::time::Duration::from_secs(10))
+            // 反向代理必须原样透传 3xx：跟随重定向会吞掉后端的 302 及其 Set-Cookie，
+            // 也会把请求带到任意主机
+            .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()
             .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?,
     };
 
+    // 不挂全局 CORS 层：静态文件响应带 Access-Control-Allow-Origin: *
+    // 会让用户浏览器里访问的任意网站都能读取本机项目目录内容。
+    // 需要跨域的是被代理的后端接口，CORS 头只在代理响应上补。
     let app = Router::new()
         .fallback(any(handler))
-        .layer(CorsLayer::permissive())
         .with_state(server_state);
 
-    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port))
+    // 默认只监听本机：0.0.0.0 会把整个项目目录暴露给同网段的任何机器
+    let bind_addr = if config.allow_lan {
+        "0.0.0.0"
+    } else {
+        "127.0.0.1"
+    };
+    let listener = tokio::net::TcpListener::bind(format!("{}:{}", bind_addr, port))
         .await
         .map_err(|e| format!("端口 {} 绑定失败: {}", port, e))?;
 
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
-    }).abort_handle();
+    })
+    .abort_handle();
 
     Ok(handle)
 }
@@ -65,6 +81,8 @@ pub async fn start_static_server(
 #[derive(Clone)]
 struct ServerState {
     root_dir: PathBuf,
+    /// 内部错误写入的文件目录（release 版没有控制台，不能用 eprintln!）
+    error_log_dir: PathBuf,
     spa_mode: bool,
     index_file: String,
     proxy_rules: Vec<ProxyRule>,
@@ -108,17 +126,23 @@ fn percent_decode(input: &str) -> Option<String> {
     String::from_utf8(result).ok()
 }
 
+/// 匹配代理规则，取路径前缀最长的一条。
+///
+/// 注意 `/`（以及空串）是合法的 catch-all 规则，前缀长度为 0；
+/// 用 `Option` 记录当前最优长度，避免 0 长度规则永远匹配不上。
 fn match_proxy_rule<'a>(path: &str, rules: &'a [ProxyRule]) -> Option<&'a ProxyRule> {
     let mut best_match: Option<&'a ProxyRule> = None;
-    let mut best_len = 0;
+    let mut best_len: Option<usize> = None;
 
     for rule in rules {
         let rule_path = rule.path.trim_end_matches('/');
         let req_path = path.trim_end_matches('/');
 
-        let matched = req_path == rule_path || req_path.starts_with(&format!("{}/", rule_path));
-        if matched && rule_path.len() > best_len {
-            best_len = rule_path.len();
+        let matched = rule_path.is_empty()
+            || req_path == rule_path
+            || req_path.starts_with(&format!("{}/", rule_path));
+        if matched && best_len.map(|best| rule_path.len() > best).unwrap_or(true) {
+            best_len = Some(rule_path.len());
             best_match = Some(rule);
         }
     }
@@ -126,10 +150,28 @@ fn match_proxy_rule<'a>(path: &str, rules: &'a [ProxyRule]) -> Option<&'a ProxyR
     best_match
 }
 
-async fn handler(
-    AxumState(state): AxumState<ServerState>,
-    req: Request,
-) -> Response {
+/// 跨域头：只加在被代理的后端响应上（本地静态文件不加，避免被任意网站读取）
+fn with_cors(mut builder: axum::http::response::Builder) -> axum::http::response::Builder {
+    builder = builder
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::ACCESS_CONTROL_ALLOW_METHODS, "*")
+        .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "*");
+    builder
+}
+
+/// 转发给后端的重写路径。
+/// 保留尾部斜杠：后端（Django/Spring/nginx 等）可能区分 `/a/b` 与 `/a/b/`
+fn rewrite_path(path: &str, rule_path: &str) -> String {
+    match path.strip_prefix(rule_path) {
+        Some("") => "/".to_string(),
+        Some(rest) if rest.starts_with('/') => rest.to_string(),
+        // 规则为 catch-all（空前缀）时原样转发
+        Some(rest) => format!("/{}", rest),
+        None => "/".to_string(),
+    }
+}
+
+async fn handler(AxumState(state): AxumState<ServerState>, req: Request) -> Response {
     let uri = req.uri().clone();
     let path = uri.path();
 
@@ -142,21 +184,24 @@ async fn handler(
 
     if let Some(rule) = match_proxy_rule(path, &state.proxy_rules) {
         if is_ws_upgrade {
-            return ws_proxy(rule, req).await;
+            return ws_proxy(rule, req, &state).await;
         }
         return proxy_request(rule, req, &state.client).await;
     }
 
-    let range = req
-        .headers()
-        .get(header::RANGE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
+    let req_headers = req.headers().clone();
+    let req_method = req.method().clone();
 
     let trimmed = path.trim_start_matches('/');
 
     if trimmed.is_empty() {
-        if let Some(resp) = serve_file(&state.root_dir.join(&state.index_file), range.as_deref()).await {
+        if let Some(resp) = serve_file(
+            &state.root_dir.join(&state.index_file),
+            &req_headers,
+            &req_method,
+        )
+        .await
+        {
             return resp;
         }
         return (StatusCode::NOT_FOUND, "Not Found").into_response();
@@ -164,17 +209,21 @@ async fn handler(
 
     if let Some(file_path) = sanitize_path(trimmed, &state.root_dir) {
         if file_path.is_file() {
-            return serve_file(&file_path, range.as_deref())
+            return serve_file(&file_path, &req_headers, &req_method)
                 .await
-                .unwrap_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "Read Error").into_response());
+                .unwrap_or_else(|| {
+                    (StatusCode::INTERNAL_SERVER_ERROR, "Read Error").into_response()
+                });
         }
 
         if file_path.is_dir() {
             let index = file_path.join(&state.index_file);
             if index.is_file() {
-                return serve_file(&index, range.as_deref())
+                return serve_file(&index, &req_headers, &req_method)
                     .await
-                    .unwrap_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "Read Error").into_response());
+                    .unwrap_or_else(|| {
+                        (StatusCode::INTERNAL_SERVER_ERROR, "Read Error").into_response()
+                    });
             }
         }
     }
@@ -182,7 +231,7 @@ async fn handler(
     if state.spa_mode {
         let index_path = state.root_dir.join(&state.index_file);
         if index_path.is_file() {
-            return serve_file(&index_path, range.as_deref())
+            return serve_file(&index_path, &req_headers, &req_method)
                 .await
                 .unwrap_or_else(|| (StatusCode::NOT_FOUND, "Not Found").into_response());
         }
@@ -191,70 +240,217 @@ async fn handler(
     (StatusCode::NOT_FOUND, "Not Found").into_response()
 }
 
-async fn serve_file(path: &PathBuf, range: Option<&str>) -> Option<Response> {
-    let content = tokio::fs::read(path).await.ok()?;
-    let mime = guess_mime(path);
-    let size = content.len();
+/// 单区间 Range 解析结果
+enum RangeSpec {
+    /// 没有 Range（或无法处理的多区间）：返回完整内容
+    Full,
+    /// 闭区间 [start, end]
+    Partial(u64, u64),
+    /// 越界：按 HTTP 规范返回 416
+    Unsatisfiable,
+}
 
-    if size > 0 {
-        if let Some(r) = range {
-            if let Some(rest) = r.strip_prefix("bytes=") {
-                if let Some((start_s, end_s)) = rest.split_once('-') {
-                    let start: usize = start_s.parse().unwrap_or(0).min(size - 1);
-                    let end: usize = if end_s.is_empty() {
-                        size - 1
-                    } else {
-                        end_s.parse().unwrap_or(size - 1).min(size - 1)
-                    };
-                    if start <= end {
-                        let len = end - start + 1;
-                        let slice = content[start..=end].to_vec();
-                        return Some(
-                            (
-                                StatusCode::PARTIAL_CONTENT,
-                                [
-                                    (header::CONTENT_TYPE, mime),
-                                    (header::CONTENT_LENGTH, len.to_string()),
-                                    (
-                                        header::CONTENT_RANGE,
-                                        format!("bytes {}-{}/{}", start, end, size),
-                                    ),
-                                    (header::ACCEPT_RANGES, "bytes".to_string()),
-                                    (
-                                        header::CACHE_CONTROL,
-                                        "no-cache, no-store, must-revalidate".to_string(),
-                                    ),
-                                ],
-                                slice,
-                            )
-                                .into_response(),
-                        );
-                    }
-                }
-            }
+fn parse_range(value: Option<&str>, len: u64) -> RangeSpec {
+    let Some(value) = value else {
+        return RangeSpec::Full;
+    };
+    let Some(rest) = value.strip_prefix("bytes=") else {
+        return RangeSpec::Full;
+    };
+    // 多区间不支持：退回完整响应（规范允许）
+    if rest.contains(',') {
+        return RangeSpec::Full;
+    }
+    let Some((start_s, end_s)) = rest.split_once('-') else {
+        return RangeSpec::Full;
+    };
+    let (start_s, end_s) = (start_s.trim(), end_s.trim());
+
+    if start_s.is_empty() {
+        // 后缀区间：最后 N 字节
+        let Ok(n) = end_s.parse::<u64>() else {
+            return RangeSpec::Full;
+        };
+        if n == 0 || len == 0 {
+            return RangeSpec::Unsatisfiable;
         }
+        let n = n.min(len);
+        return RangeSpec::Partial(len - n, len - 1);
     }
 
-    Some(
-        (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, mime),
-                (header::CONTENT_LENGTH, size.to_string()),
-                (header::ACCEPT_RANGES, "bytes".to_string()),
-                (
-                    header::CACHE_CONTROL,
-                    "no-cache, no-store, must-revalidate".to_string(),
-                ),
-            ],
-            content,
-        )
-            .into_response(),
+    let Ok(start) = start_s.parse::<u64>() else {
+        return RangeSpec::Full;
+    };
+    if start >= len {
+        return RangeSpec::Unsatisfiable;
+    }
+    let end = if end_s.is_empty() {
+        len - 1
+    } else {
+        match end_s.parse::<u64>() {
+            Ok(e) => e.min(len - 1),
+            Err(_) => return RangeSpec::Full,
+        }
+    };
+    if end < start {
+        return RangeSpec::Unsatisfiable;
+    }
+    RangeSpec::Partial(start, end)
+}
+
+/// 文件响应：流式读取 + 单区间 Range + ETag 条件请求 + HEAD。
+///
+/// 旧实现把整个文件读进内存再切片，托管大文件（视频等）时内存会成倍膨胀，
+/// Range 也失去了流式传输的意义。
+async fn serve_file(
+    path: &std::path::Path,
+    req_headers: &HeaderMap,
+    method: &Method,
+) -> Option<Response> {
+    let meta = tokio::fs::metadata(path).await.ok()?;
+    if meta.is_dir() {
+        return None;
+    }
+    let len = meta.len();
+    let mime = guess_mime(path);
+
+    // 弱 ETag：长度 + 修改时间，足够判断文件是否变化
+    let etag = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| format!("\"{:x}-{:x}\"", len, d.as_nanos()));
+
+    let conditional_hit = match (
+        etag.as_deref(),
+        req_headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok()),
+    ) {
+        (Some(tag), Some(client_tag)) => client_tag.trim() == tag,
+        _ => false,
+    };
+    if conditional_hit {
+        let mut resp = Response::builder().status(StatusCode::NOT_MODIFIED);
+        if let Some(tag) = etag.as_deref() {
+            resp = resp.header(header::ETAG, tag);
+        }
+        return resp.body(Body::empty()).ok();
+    }
+
+    let is_head = method == Method::HEAD;
+    // 用 no-cache（每次校验）+ ETag 取代 no-store：调试时不会拿到旧文件，
+    // 同时命中 304 时省掉重复传输
+    let base_headers = |builder: axum::http::response::Builder,
+                        extra: Vec<(HeaderName, String)>| {
+        let mut builder = builder
+            .header(header::CONTENT_TYPE, mime.clone())
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CACHE_CONTROL, "no-cache, must-revalidate");
+        if let Some(tag) = etag.as_deref() {
+            builder = builder.header(header::ETAG, tag);
+        }
+        for (name, value) in extra {
+            builder = builder.header(name, value);
+        }
+        builder
+    };
+
+    let (status, start, end) = match parse_range(
+        req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()),
+        len,
+    ) {
+        RangeSpec::Full => (StatusCode::OK, 0, len.saturating_sub(1)),
+        RangeSpec::Partial(start, end) => (StatusCode::PARTIAL_CONTENT, start, end),
+        RangeSpec::Unsatisfiable => {
+            let resp = Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{}", len))
+                .header(header::ACCEPT_RANGES, "bytes")
+                .body(Body::empty())
+                .ok()?;
+            return Some(resp);
+        }
+    };
+
+    // 空文件：只回响应头
+    if len == 0 {
+        let resp = base_headers(Response::builder().status(StatusCode::OK), vec![])
+            .header(header::CONTENT_LENGTH, "0")
+            .body(Body::empty())
+            .ok()?;
+        return Some(resp);
+    }
+
+    let content_length = end - start + 1;
+    let extra = if status == StatusCode::PARTIAL_CONTENT {
+        vec![(
+            header::CONTENT_RANGE,
+            format!("bytes {}-{}/{}", start, end, len),
+        )]
+    } else {
+        vec![]
+    };
+    let builder = base_headers(Response::builder().status(status), extra)
+        .header(header::CONTENT_LENGTH, content_length.to_string());
+
+    if is_head {
+        return builder.body(Body::empty()).ok();
+    }
+
+    let mut file = tokio::fs::File::open(path).await.ok()?;
+    if start > 0 {
+        use tokio::io::AsyncSeekExt;
+        file.seek(std::io::SeekFrom::Start(start)).await.ok()?;
+    }
+
+    // 每次读取一块，边读边发，内存占用与文件大小无关
+    let stream =
+        futures_util::stream::unfold((file, content_length), |(mut file, remaining)| async move {
+            if remaining == 0 {
+                return None;
+            }
+            const CHUNK: u64 = 64 * 1024;
+            let to_read = remaining.min(CHUNK) as usize;
+            let mut buf = vec![0u8; to_read];
+            use tokio::io::AsyncReadExt;
+            match file.read(&mut buf).await {
+                Ok(0) => None,
+                Ok(n) => {
+                    buf.truncate(n);
+                    Some((
+                        Ok::<_, std::io::Error>(Bytes::from(buf)),
+                        (file, remaining - n as u64),
+                    ))
+                }
+                Err(e) => Some((Err(e), (file, 0))),
+            }
+        });
+
+    builder.body(Body::from_stream(stream)).ok()
+}
+
+/// WebSocket 握手时不转发给后端的逐跳头
+fn is_ws_handshake_header(name: &HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "host"
+            | "connection"
+            | "upgrade"
+            | "sec-websocket-key"
+            | "sec-websocket-version"
+            | "sec-websocket-extensions"
     )
 }
 
-/// 将 WebSocket 升级请求代理到目标服务（支持 Vite HMR 等场景）
-async fn ws_proxy(rule: &ProxyRule, req: Request) -> Response {
+/// 将 WebSocket 升级请求代理到目标服务（支持 Vite HMR 等场景）。
+///
+/// 先与后端完成握手再回客户端 101，这样才能：
+/// - 把后端选定的子协议（Sec-WebSocket-Protocol）回给浏览器，否则带子协议的
+///   连接会被浏览器直接拒绝；
+/// - 转发 Cookie / Authorization / Origin 等握手头，鉴权的 WS 端点才连得上；
+/// - 后端连不上时返回 502 而不是"看似成功的 101 后立刻断开"。
+async fn ws_proxy(rule: &ProxyRule, req: Request, state: &ServerState) -> Response {
     let target = rule.target.trim_end_matches('/');
     let scheme = if target.starts_with("https://") {
         "wss"
@@ -273,13 +469,7 @@ async fn ws_proxy(rule: &ProxyRule, req: Request) -> Response {
         .unwrap_or_default();
 
     let proxy_path = if rule.rewrite {
-        let rule_path = rule.path.trim_end_matches('/');
-        let stripped = path.trim_end_matches('/').strip_prefix(rule_path).unwrap_or("");
-        if stripped.is_empty() {
-            String::new()
-        } else {
-            stripped.to_string()
-        }
+        rewrite_path(path, rule.path.trim_end_matches('/'))
     } else {
         path.to_string()
     };
@@ -293,55 +483,114 @@ async fn ws_proxy(rule: &ProxyRule, req: Request) -> Response {
         Err(_) => return (StatusCode::BAD_REQUEST, "WebSocket upgrade failed").into_response(),
     };
 
+    // 用原始握手头构造后端请求；tungstenite 会补上它自己计算的那些字段
+    let mut backend_req =
+        match tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+            ws_url.as_str(),
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    format!("WebSocket 目标地址无效: {}", e),
+                )
+                    .into_response();
+            }
+        };
+    for (name, value) in parts.headers.iter() {
+        if is_ws_handshake_header(name) {
+            continue;
+        }
+        backend_req
+            .headers_mut()
+            .insert(name.clone(), value.clone());
+    }
+
+    let connected = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio_tungstenite::connect_async(backend_req),
+    )
+    .await;
+
+    let (backend, backend_response) = match connected {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            crate::models::append_error_log(
+                &state.error_log_dir,
+                &format!("WebSocket 代理连接失败 {}: {}", ws_url, e),
+            );
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!("WebSocket 代理连接失败: {}", e),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            crate::models::append_error_log(
+                &state.error_log_dir,
+                &format!("WebSocket 代理连接超时: {}", ws_url),
+            );
+            return (StatusCode::GATEWAY_TIMEOUT, "WebSocket 代理连接超时").into_response();
+        }
+    };
+
+    // 把后端选定的子协议回给浏览器，否则浏览器会因响应里没有子协议而拒绝连接
+    let negotiated: Vec<String> = backend_response
+        .headers()
+        .get(header::SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.split(',').map(|s| s.trim().to_string()).collect())
+        .unwrap_or_default();
+    let upgrade = if negotiated.is_empty() {
+        upgrade
+    } else {
+        upgrade.protocols(negotiated)
+    };
+
     upgrade.on_upgrade(move |socket| async move {
-        match tokio_tungstenite::connect_async(&ws_url).await {
-            Ok((backend, _)) => {
-                let (mut client_tx, mut client_rx) = socket.split();
-                let (mut backend_tx, mut backend_rx) = backend.split();
+        let (mut client_tx, mut client_rx) = socket.split();
+        let (mut backend_tx, mut backend_rx) = backend.split();
 
-                let client_to_backend = async move {
-                    while let Some(msg) = client_rx.next().await {
-                        match msg {
-                            Ok(m) => {
-                                if let Some(t) = axum_to_tg(m) {
-                                    if backend_tx.send(t).await.is_err() {
-                                        break;
-                                    }
-                                }
+        let client_to_backend = async move {
+            while let Some(msg) = client_rx.next().await {
+                match msg {
+                    Ok(m) => {
+                        if let Some(t) = axum_to_tg(m) {
+                            if backend_tx.send(t).await.is_err() {
+                                break;
                             }
-                            Err(_) => break,
                         }
                     }
-                };
-
-                let backend_to_client = async move {
-                    while let Some(msg) = backend_rx.next().await {
-                        match msg {
-                            Ok(m) => {
-                                if let Some(t) = tg_to_axum(m) {
-                                    if client_tx.send(t).await.is_err() {
-                                        break;
-                                    }
-                                }
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                };
-
-                tokio::select! {
-                    _ = client_to_backend => {},
-                    _ = backend_to_client => {},
+                    Err(_) => break,
                 }
             }
-            Err(_) => {}
+        };
+
+        let backend_to_client = async move {
+            while let Some(msg) = backend_rx.next().await {
+                match msg {
+                    Ok(m) => {
+                        if let Some(t) = tg_to_axum(m) {
+                            if client_tx.send(t).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        };
+
+        tokio::select! {
+            _ = client_to_backend => {},
+            _ = backend_to_client => {},
         }
     })
 }
 
 fn axum_to_tg(msg: WsMessage) -> Option<TgMessage> {
     match msg {
-        WsMessage::Text(t) => Some(TgMessage::Text(t.to_string().into())),
+        WsMessage::Text(t) => Some(TgMessage::Text(t.to_string())),
         WsMessage::Binary(b) => Some(TgMessage::Binary(b.to_vec())),
         WsMessage::Ping(b) => Some(TgMessage::Ping(b.to_vec())),
         WsMessage::Pong(b) => Some(TgMessage::Pong(b.to_vec())),
@@ -369,19 +618,34 @@ fn tg_to_axum(msg: TgMessage) -> Option<WsMessage> {
 async fn proxy_request(rule: &ProxyRule, req: Request, client: &reqwest::Client) -> Response {
     let target = rule.target.trim_end_matches('/');
     let path = req.uri().path();
-    let query = req.uri().query().map(|q| format!("?{}", q)).unwrap_or_default();
+    let query = req
+        .uri()
+        .query()
+        .map(|q| format!("?{}", q))
+        .unwrap_or_default();
 
     let proxy_url = if rule.rewrite {
-        let rule_path = rule.path.trim_end_matches('/');
-        let stripped = path.trim_end_matches('/').strip_prefix(rule_path).unwrap_or("");
-        if stripped.is_empty() {
-            format!("{}{}", target, query)
-        } else {
-            format!("{}{}{}", target, stripped, query)
-        }
+        let rewritten = rewrite_path(path, rule.path.trim_end_matches('/'));
+        format!("{}{}{}", target, rewritten, query)
     } else {
         format!("{}{}{}", target, path, query)
     };
+
+    // 跨域预检：直接回 204，不必打扰后端（等价于原先 CorsLayer::permissive 的行为）
+    if req.method() == Method::OPTIONS
+        && req
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD)
+    {
+        let resp = with_cors(
+            Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .header(header::ACCESS_CONTROL_MAX_AGE, "600"),
+        )
+        .body(Body::empty())
+        .unwrap_or_else(|_| (StatusCode::NO_CONTENT, "").into_response());
+        return resp;
+    }
 
     let method = match *req.method() {
         Method::GET => reqwest::Method::GET,
@@ -402,7 +666,13 @@ async fn proxy_request(rule: &ProxyRule, req: Request, client: &reqwest::Client)
         let name_str = name.as_str();
         if matches!(
             name_str,
-            "host" | "connection" | "transfer-encoding" | "content-length" | "accept-encoding"
+            "host"
+                | "connection"
+                | "transfer-encoding"
+                | "content-length"
+                | "accept-encoding"
+                | "origin"
+                | "referer"
         ) {
             continue;
         }
@@ -411,15 +681,18 @@ async fn proxy_request(rule: &ProxyRule, req: Request, client: &reqwest::Client)
         }
     }
 
-    let body_bytes = match axum::body::to_bytes(body, 50 * 1024 * 1024).await {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            return (StatusCode::PAYLOAD_TOO_LARGE, "请求体超过 50MB 限制").into_response();
-        }
-    };
-
-    if !body_bytes.is_empty() {
-        req_builder = req_builder.body(body_bytes);
+    // 流式转发请求体：不再整份读进内存，也不再有 50MB 的人工上限。
+    // 只在原请求确实带 body 时才挂上——否则 GET 会被加上 Transfer-Encoding: chunked，
+    // 部分后端会因此拒绝请求
+    let has_body = parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v != "0")
+        .unwrap_or(false)
+        || parts.headers.contains_key(header::TRANSFER_ENCODING);
+    if has_body {
+        req_builder = req_builder.body(reqwest::Body::wrap_stream(body.into_data_stream()));
     }
 
     match req_builder.send().await {
@@ -428,13 +701,11 @@ async fn proxy_request(rule: &ProxyRule, req: Request, client: &reqwest::Client)
             let resp_headers = resp.headers().clone();
 
             let stream = resp.bytes_stream();
-            let body = Body::from_stream(stream.map_err(|e| {
-                std::io::Error::new(std::io::ErrorKind::Other, e)
-            }));
+            let body = Body::from_stream(stream.map_err(std::io::Error::other));
 
-            let mut response = Response::builder().status(status.as_u16());
+            let mut builder = with_cors(Response::builder().status(status.as_u16()));
 
-            if let Some(headers_mut) = response.headers_mut() {
+            if let Some(headers_mut) = builder.headers_mut() {
                 for (key, value) in resp_headers.iter() {
                     let key_str = key.as_str();
                     if matches!(
@@ -443,11 +714,12 @@ async fn proxy_request(rule: &ProxyRule, req: Request, client: &reqwest::Client)
                     ) {
                         continue;
                     }
-                    headers_mut.insert(key, value.clone());
+                    // 必须用 append：insert 会把同名多值头（典型是 Set-Cookie）压成最后一个
+                    headers_mut.append(key, value.clone());
                 }
             }
 
-            response
+            builder
                 .body(body)
                 .unwrap_or_else(|_| (StatusCode::BAD_GATEWAY, "Proxy Error").into_response())
         }
@@ -458,7 +730,7 @@ async fn proxy_request(rule: &ProxyRule, req: Request, client: &reqwest::Client)
     }
 }
 
-fn guess_mime(path: &PathBuf) -> String {
+fn guess_mime(path: &std::path::Path) -> String {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -491,5 +763,134 @@ fn guess_mime(path: &PathBuf) -> String {
         "jsx" => "application/javascript; charset=utf-8".to_string(),
         "tsx" => "application/javascript; charset=utf-8".to_string(),
         _ => "application/octet-stream".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::{parse_range, RangeSpec};
+
+    fn partial(spec: RangeSpec) -> (u64, u64) {
+        match spec {
+            RangeSpec::Partial(s, e) => (s, e),
+            _ => panic!("期望 Partial"),
+        }
+    }
+
+    #[test]
+    fn no_range_returns_full() {
+        assert!(matches!(parse_range(None, 100), RangeSpec::Full));
+        assert!(matches!(
+            parse_range(Some("bytes=0-"), 0),
+            RangeSpec::Unsatisfiable
+        ));
+    }
+
+    #[test]
+    fn normal_ranges() {
+        assert_eq!(partial(parse_range(Some("bytes=0-99"), 100)), (0, 99));
+        assert_eq!(partial(parse_range(Some("bytes=10-20"), 100)), (10, 20));
+        // 开放区间取到文件末尾
+        assert_eq!(partial(parse_range(Some("bytes=90-"), 100)), (90, 99));
+        // 结束位置越界时收敛到末尾，而不是报错
+        assert_eq!(partial(parse_range(Some("bytes=50-999"), 100)), (50, 99));
+    }
+
+    #[test]
+    fn suffix_ranges() {
+        // 最后 10 字节
+        assert_eq!(partial(parse_range(Some("bytes=-10"), 100)), (90, 99));
+        // 后缀长度超过文件大小：整份返回
+        assert_eq!(partial(parse_range(Some("bytes=-500"), 100)), (0, 99));
+    }
+
+    #[test]
+    fn unsatisfiable_ranges() {
+        assert!(matches!(
+            parse_range(Some("bytes=100-"), 100),
+            RangeSpec::Unsatisfiable
+        ));
+        assert!(matches!(
+            parse_range(Some("bytes=200-300"), 100),
+            RangeSpec::Unsatisfiable
+        ));
+        assert!(matches!(
+            parse_range(Some("bytes=-0"), 100),
+            RangeSpec::Unsatisfiable
+        ));
+        assert!(matches!(
+            parse_range(Some("bytes=50-10"), 100),
+            RangeSpec::Unsatisfiable
+        ));
+    }
+
+    #[test]
+    fn unsupported_forms_fall_back_to_full() {
+        // 多区间与非法语法都退回完整响应
+        assert!(matches!(
+            parse_range(Some("bytes=0-10,20-30"), 100),
+            RangeSpec::Full
+        ));
+        assert!(matches!(
+            parse_range(Some("items=0-10"), 100),
+            RangeSpec::Full
+        ));
+        assert!(matches!(
+            parse_range(Some("bytes=abc-def"), 100),
+            RangeSpec::Full
+        ));
+    }
+}
+
+#[cfg(test)]
+mod proxy_rule_tests {
+    use super::{match_proxy_rule, rewrite_path};
+    use crate::models::ProxyRule;
+
+    fn rule(path: &str) -> ProxyRule {
+        ProxyRule {
+            path: path.to_string(),
+            target: "http://127.0.0.1:1".to_string(),
+            rewrite: false,
+        }
+    }
+
+    /// "/" 是合法的 catch-all 规则：前缀长度为 0，不能被"最长前缀"逻辑排除掉
+    #[test]
+    fn catch_all_rule_matches_everything() {
+        let rules = vec![rule("/")];
+        assert!(match_proxy_rule("/", &rules).is_some());
+        assert!(match_proxy_rule("/foo", &rules).is_some());
+        assert!(match_proxy_rule("/foo/bar/baz", &rules).is_some());
+    }
+
+    #[test]
+    fn longest_prefix_wins() {
+        let rules = vec![rule("/"), rule("/api"), rule("/api/v2")];
+        assert_eq!(
+            match_proxy_rule("/api/v2/users", &rules).unwrap().path,
+            "/api/v2"
+        );
+        assert_eq!(match_proxy_rule("/api/users", &rules).unwrap().path, "/api");
+        assert_eq!(match_proxy_rule("/other", &rules).unwrap().path, "/");
+    }
+
+    #[test]
+    fn non_matching_path_returns_none() {
+        let rules = vec![rule("/api")];
+        // 仅前缀相同但不在路径边界上，不应命中
+        assert!(match_proxy_rule("/apix", &rules).is_none());
+        assert!(match_proxy_rule("/", &rules).is_none());
+    }
+
+    /// 尾部斜杠对部分后端有语义差别，重写时必须保留
+    #[test]
+    fn rewrite_keeps_trailing_slash() {
+        assert_eq!(rewrite_path("/api/users/123/", "/api"), "/users/123/");
+        assert_eq!(rewrite_path("/api/users", "/api"), "/users");
+        assert_eq!(rewrite_path("/api", "/api"), "/");
+        assert_eq!(rewrite_path("/api/", "/api"), "/");
+        // catch-all 规则：原样转发
+        assert_eq!(rewrite_path("/foo/bar", ""), "/foo/bar");
     }
 }

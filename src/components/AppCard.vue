@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { MoreFilled, Edit, Delete, VideoPlay, SwitchButton, CloseBold, Document, RefreshRight, Link, TrendCharts, CopyDocument, Loading } from '@element-plus/icons-vue'
+import { MoreFilled, Edit, Delete, VideoPlay, SwitchButton, CloseBold, Document, RefreshRight, Link, TrendCharts, CopyDocument, Loading, WarningFilled, CircleCheckFilled, Clock, FolderOpened } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { openUrl } from '@tauri-apps/plugin-opener'
-import type { AppInstance } from '../App'
+import type { AppInstance, HealthInfo } from '../types/app'
+import { useAppStats } from '../composables/useAppStats'
+import { openAppWorkDir } from '../utils/openWorkDir'
 import AppLogDialog from './AppLogDialog.vue'
 import MonitorChart from './MonitorChart.vue'
 
@@ -11,6 +13,9 @@ const props = defineProps<{
   app: AppInstance
   dragging?: boolean
   dropTarget?: boolean
+  dropPosition?: 'before' | 'after' | null
+  health?: HealthInfo | null
+  pendingAction?: 'start' | 'stop' | 'restart' | null
 }>()
 
 const emit = defineEmits<{
@@ -22,52 +27,73 @@ const emit = defineEmits<{
   delete: [app: AppInstance]
   dragstart: [id: string]
   dragend: []
-  dragenter: [id: string]
+  dragenter: [id: string, position: 'before' | 'after']
   drop: [id: string]
 }>()
 
 const logVisible = ref(false)
 const monitorVisible = ref(false)
 
-const isStaticServer = computed(() => props.app.config.app_type === 'StaticServer')
+const { isStaticServer, cpuText, memoryText, runningDuration, serverUrl } = useAppStats(
+  () => props.app
+)
+
 const appTypeText = computed(() => isStaticServer.value ? '静态' : '命令')
 
-const statusDot = computed(() => props.app.stopping ? 'closing' : (props.app.running ? 'running' : 'stopped'))
+const workDir = computed(() => (
+  isStaticServer.value
+    ? (props.app.config.static_server?.root_dir || '')
+    : (props.app.config.work_dir || '')
+).trim())
 
-const cpuText = computed(() => {
-  if (!props.app.process_info) return '-'
-  return `${props.app.process_info.cpu_usage}%`
+const workDirLabel = computed(() => isStaticServer.value ? '打开文件目录' : '打开工作目录')
+
+const statusDot = computed(() => {
+  if (props.app.stopping) return 'closing'
+  if (!props.app.running) return 'stopped'
+  if (props.app.config.ready_check !== 'None' && !props.app.ready) return 'starting'
+  return 'running'
 })
 
-const memoryText = computed(() => {
-  if (!props.app.process_info) return '-'
-  return `${props.app.process_info.memory_mb}MB`
+const nameTitle = computed(() => {
+  const desc = props.app.config.description
+  return desc ? `${props.app.config.name} · ${desc}` : props.app.config.name
 })
 
-const serverUrl = computed(() => {
-  if (isStaticServer.value) {
-    const port = props.app.server_port || props.app.config.static_server?.port
-    return port ? `http://localhost:${port}` : null
+const showHealth = computed(() =>
+  props.app.running && props.app.config.health_check !== 'None'
+)
+
+const healthState = computed(() => {
+  if (!props.health || props.health.last_check_at === 0) return 'pending'
+  return props.health.healthy ? 'healthy' : 'unhealthy'
+})
+
+function formatClock(ts: number) {
+  return new Date(ts * 1000).toLocaleTimeString('zh-CN', { hour12: false })
+}
+
+const healthTitle = computed(() => {
+  const health = props.health
+  if (!health || health.last_check_at === 0) return '等待首次健康检查'
+  const parts = [health.healthy ? '健康' : `连续失败 ${health.consecutive_failures} 次`]
+  parts.push(`最近检查 ${formatClock(health.last_check_at)}`)
+  if (health.restarts_last_hour > 0) {
+    parts.push(`近 1 小时重启 ${health.restarts_last_hour} 次`)
   }
-  return props.app.config.url || null
-})
-
-const runningDuration = computed(() => {
-  if (!props.app.started_at) return '-'
-  const now = Math.floor(Date.now() / 1000)
-  const diff = now - props.app.started_at
-  if (diff < 0) return '-'
-  const hours = Math.floor(diff / 3600)
-  const minutes = Math.floor((diff % 3600) / 60)
-  const seconds = diff % 60
-  if (hours > 0) return `${hours}h${minutes}m`
-  if (minutes > 0) return `${minutes}m${seconds}s`
-  return `${seconds}s`
+  return parts.join(' · ')
 })
 
 const colorVar = computed(() => ({
   '--accent': props.app.config.color || 'var(--el-color-primary)'
 }))
+
+function handleDragOver(event: DragEvent) {
+  const el = event.currentTarget as HTMLElement
+  const rect = el.getBoundingClientRect()
+  const position = event.clientY < rect.top + rect.height / 2 ? 'before' : 'after'
+  emit('dragenter', props.app.config.id, position)
+}
 
 function handleStop() { emit('stop', props.app.config.id, false) }
 function handleForceStop() { emit('stop', props.app.config.id, true) }
@@ -86,82 +112,121 @@ async function openInBrowser() {
 <template>
   <div
     class="app-card"
-    :class="{ running: app.running, stopped: !app.running, dragging, 'drop-target': dropTarget }"
+    :class="{ running: app.running, stopped: !app.running, dragging, 'drop-target': dropTarget, 'drop-before': dropPosition === 'before', 'drop-after': dropPosition === 'after' }"
+    :aria-busy="pendingAction ? 'true' : undefined"
     :style="colorVar"
     draggable="true"
     @dragstart="emit('dragstart', app.config.id)"
     @dragend="emit('dragend')"
-    @dragenter.prevent="emit('dragenter', app.config.id)"
-    @dragover.prevent
+    @dragenter.prevent="handleDragOver"
+    @dragover.prevent="handleDragOver"
     @drop.prevent.stop="emit('drop', app.config.id)"
   >
     <div class="card-accent" />
 
     <div class="card-row">
-      <div class="card-left">
-        <div class="name-row">
-          <span class="dot" :class="statusDot" />
-          <span class="app-name">{{ app.config.name }}</span>
-          <span class="badge type" :class="{ static: isStaticServer }">{{ appTypeText }}</span>
-          <span class="badge group" v-if="app.config.group">{{ app.config.group }}</span>
-        </div>
-        <div class="sub-row">
-          <template v-if="isStaticServer">
-            <span class="sub-item">:{{ app.config.static_server?.port || '-' }}</span>
-          </template>
-          <template v-else>
-            <el-tooltip :content="app.config.command" placement="top">
-              <span class="sub-item cmd">{{ app.config.command }}</span>
-            </el-tooltip>
-          </template>
-          <span class="sub-item" v-if="app.config.description">{{ app.config.description }}</span>
-        </div>
+      <div class="name-row">
+        <span class="dot" :class="statusDot" />
+        <span class="app-name" :title="nameTitle">{{ app.config.name }}</span>
+        <span class="badge type">{{ appTypeText }}</span>
+        <span class="badge group" v-if="app.config.group" :title="app.config.group">{{ app.config.group }}</span>
+        <el-tooltip v-if="showHealth" :content="healthTitle" placement="top">
+          <span class="health" :class="healthState" :aria-label="healthTitle">
+            <el-icon v-if="healthState === 'healthy'"><CircleCheckFilled /></el-icon>
+            <el-icon v-else-if="healthState === 'unhealthy'"><WarningFilled /></el-icon>
+            <el-icon v-else><Clock /></el-icon>
+            <span v-if="health && health.restarts_last_hour > 0" class="health-restarts">↻{{ health.restarts_last_hour }}</span>
+          </span>
+        </el-tooltip>
       </div>
-      <el-dropdown trigger="click" class="card-more" size="small">
-        <button class="more-btn"><el-icon :size="14"><MoreFilled /></el-icon></button>
-        <template #dropdown>
-          <el-dropdown-menu>
-            <el-dropdown-item @click="logVisible = true"><el-icon><Document /></el-icon> 日志</el-dropdown-item>
-            <el-dropdown-item v-if="serverUrl && app.running" @click="openInBrowser"><el-icon><Link /></el-icon> 打开</el-dropdown-item>
-            <el-dropdown-item @click="emit('copy', app)"><el-icon><CopyDocument /></el-icon> 复制</el-dropdown-item>
-            <el-dropdown-item :disabled="app.running" @click="emit('edit', app)"><el-icon><Edit /></el-icon> 编辑</el-dropdown-item>
-            <el-dropdown-item :disabled="app.running" divided @click="emit('delete', app)"><el-icon><Delete /></el-icon> 删除</el-dropdown-item>
-          </el-dropdown-menu>
+      <div class="sub-row">
+        <template v-if="isStaticServer">
+          <span class="sub-item">:{{ app.config.static_server?.port || '-' }}</span>
         </template>
-      </el-dropdown>
+        <template v-else>
+          <el-tooltip :content="app.config.command" placement="top">
+            <span class="sub-item cmd">{{ app.config.command }}</span>
+          </el-tooltip>
+        </template>
+        <span class="sub-item desc" v-if="app.config.description" :title="app.config.description">{{ app.config.description }}</span>
+      </div>
     </div>
 
-    <div class="exit-banner" v-if="!app.running && app.exit_reason">
-      ⚠ {{ app.exit_reason }}
+    <div class="exit-banner" v-if="!app.running && app.exit_reason" :title="app.exit_reason">
+      <el-icon :size="12"><WarningFilled /></el-icon>
+      <span>{{ app.exit_reason }}</span>
     </div>
 
     <div class="card-stats" v-if="app.running">
-      <div class="stats-row">
-        <span class="stat" v-if="app.pid">PID <b>{{ app.pid }}</b></span>
-        <span class="stat" v-if="app.started_at">{{ runningDuration }}</span>
-        <span class="stat" v-if="app.process_info">CPU <b class="cpu">{{ cpuText }}</b></span>
-        <span class="stat" v-if="app.process_info">MEM <b class="mem">{{ memoryText }}</b></span>
-        <a v-if="serverUrl" class="stat link" @click.prevent="openInBrowser">{{ serverUrl }}</a>
-      </div>
+      <span class="stat" v-if="app.pid">PID <b>{{ app.pid }}</b></span>
+      <span class="stat" v-if="app.started_at">{{ runningDuration }}</span>
+      <span class="stat" v-if="app.process_info"><span class="stat-k">CPU</span> <b class="cpu">{{ cpuText }}</b></span>
+      <span class="stat" v-if="app.process_info"><span class="stat-k">MEM</span> <b class="mem">{{ memoryText }}</b></span>
+      <span class="stat" v-if="app.process_info && app.process_info.process_count > 1">×{{ app.process_info.process_count }}</span>
+      <span class="stat starting" v-if="app.config.ready_check !== 'None' && !app.ready">启动中…</span>
+      <a v-if="serverUrl" class="stat link" @click.prevent="openInBrowser">{{ serverUrl }}</a>
     </div>
 
     <div class="card-actions">
-      <template v-if="!app.running">
-        <button class="btn start" @click="emit('start', app.config.id)"><el-icon><VideoPlay /></el-icon> 启动</button>
+      <template v-if="pendingAction">
+        <span class="pending-text" :class="pendingAction">
+          <el-icon class="is-loading"><Loading /></el-icon>
+          {{ pendingAction === 'restart' ? '重启中…' : pendingAction === 'start' ? '启动中…' : '停止中…' }}
+        </span>
+      </template>
+      <template v-else-if="!app.running">
+        <button type="button" class="btn start" @click="emit('start', app.config.id)">
+          <el-icon><VideoPlay /></el-icon> 启动
+        </button>
       </template>
       <template v-else-if="app.stopping">
-        <span class="closing-text"><el-icon class="is-loading"><Loading /></el-icon> 正在关闭...</span>
-        <button class="btn kill" v-if="!isStaticServer" @click="handleForceStop"><el-icon><CloseBold /></el-icon></button>
+        <span class="closing-text"><el-icon class="is-loading"><Loading /></el-icon> 正在关闭…</span>
       </template>
       <template v-else>
-        <button class="btn stop" @click="handleStop"><el-icon><SwitchButton /></el-icon> 关闭</button>
-        <button class="btn kill" v-if="!isStaticServer" @click="handleForceStop"><el-icon><CloseBold /></el-icon></button>
-        <button class="btn icon" @click="emit('restart', app.config.id)" title="重启"><el-icon><RefreshRight /></el-icon></button>
-        <button class="btn icon" v-if="serverUrl" @click="openInBrowser" title="打开"><el-icon><Link /></el-icon></button>
+        <button type="button" class="btn stop" @click="handleStop">
+          <el-icon><SwitchButton /></el-icon> 停止
+        </button>
       </template>
+
       <span class="grow" />
-      <button v-if="app.running && app.config.app_type === 'Command'" class="btn icon" @click="monitorVisible = true" title="监控"><el-icon><TrendCharts /></el-icon></button>
-      <button class="btn icon" @click="logVisible = true" title="日志"><el-icon><Document /></el-icon></button>
+
+      <button type="button" class="btn ghost" title="日志" aria-label="日志" @click="logVisible = true">
+        <el-icon><Document /></el-icon>
+      </button>
+
+      <el-dropdown trigger="click" size="small" :disabled="!!pendingAction">
+        <button type="button" class="btn ghost" title="更多操作" aria-label="更多操作">
+          <el-icon><MoreFilled /></el-icon>
+        </button>
+        <template #dropdown>
+          <el-dropdown-menu>
+            <el-dropdown-item v-if="serverUrl && app.running" @click="openInBrowser">
+              <el-icon><Link /></el-icon> 打开
+            </el-dropdown-item>
+            <el-dropdown-item v-if="workDir" @click="openAppWorkDir(app.config.id)">
+              <el-icon><FolderOpened /></el-icon> {{ workDirLabel }}
+            </el-dropdown-item>
+            <el-dropdown-item v-if="app.running && app.config.app_type === 'Command'" @click="monitorVisible = true">
+              <el-icon><TrendCharts /></el-icon> 监控
+            </el-dropdown-item>
+            <el-dropdown-item v-if="app.running" @click="emit('restart', app.config.id)">
+              <el-icon><RefreshRight /></el-icon> 重启
+            </el-dropdown-item>
+            <el-dropdown-item v-if="app.running && !isStaticServer" divided @click="handleForceStop">
+              <el-icon><CloseBold /></el-icon> 强制关闭
+            </el-dropdown-item>
+            <el-dropdown-item divided @click="emit('copy', app)">
+              <el-icon><CopyDocument /></el-icon> 复制
+            </el-dropdown-item>
+            <el-dropdown-item :disabled="app.running" @click="emit('edit', app)">
+              <el-icon><Edit /></el-icon> 编辑
+            </el-dropdown-item>
+            <el-dropdown-item :disabled="app.running" divided @click="emit('delete', app)">
+              <el-icon><Delete /></el-icon> 删除
+            </el-dropdown-item>
+          </el-dropdown-menu>
+        </template>
+      </el-dropdown>
     </div>
   </div>
 
@@ -172,139 +237,138 @@ async function openInBrowser() {
 <style scoped lang="scss">
 .app-card {
   position: relative;
-  background: #fff;
-  border-radius: 8px;
-  border: 1px solid rgba(0, 0, 0, 0.06);
-  padding: 8px 10px 6px;
+  background: var(--surface-1);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  padding: 9px 10px 8px 13px;
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  transition: all 0.2s ease;
+  gap: 6px;
+  min-height: 147px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
   overflow: hidden;
+  cursor: grab;
 
   &:hover {
-    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.06);
-    border-color: rgba(0, 0, 0, 0.1);
+    border-color: var(--border-strong);
+    box-shadow: var(--shadow-sm);
   }
 
-  &.running {
-    border-color: rgba(82, 196, 26, 0.2);
-    background: linear-gradient(180deg, rgba(82, 196, 26, 0.02) 0%, #fff 100%);
+  &:active {
+    cursor: grabbing;
   }
-  &.running:hover {
-    box-shadow: 0 2px 12px rgba(82, 196, 26, 0.08);
-    border-color: rgba(82, 196, 26, 0.3);
-  }
-  &.stopped { opacity: 0.85; }
-  &.stopped:hover { opacity: 1; }
 
   &.dragging {
     opacity: 0.5;
-    transform: scale(0.98);
+    cursor: grabbing;
   }
 
   &.drop-target {
     border-color: var(--el-color-primary);
     box-shadow: 0 0 0 2px var(--el-color-primary-light-7);
   }
-}
 
-html.dark .app-card {
-  background: #1a1a1c;
-  border-color: rgba(255, 255, 255, 0.06);
-  &:hover { border-color: rgba(255, 255, 255, 0.1); }
-  &.running {
-    background: linear-gradient(180deg, rgba(82, 196, 26, 0.03) 0%, #1a1a1c 100%);
-    border-color: rgba(82, 196, 26, 0.15);
+  &.drop-before {
+    box-shadow: inset 0 2px 0 var(--el-color-primary), 0 0 0 2px var(--el-color-primary-light-7);
   }
-  &.running:hover { border-color: rgba(82, 196, 26, 0.25); }
+
+  &.drop-after {
+    box-shadow: inset 0 -2px 0 var(--el-color-primary), 0 0 0 2px var(--el-color-primary-light-7);
+  }
 }
 
 .card-accent {
   position: absolute;
   top: 0;
   left: 0;
-  width: 3px;
+  width: 2px;
   height: 100%;
   background: var(--accent);
-  opacity: 0.7;
-  border-radius: 0 2px 2px 0;
+  opacity: 0.75;
 }
 
 .card-row {
   display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 6px;
-}
-
-.card-left {
-  flex: 1;
-  min-width: 0;
-  display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
+  min-width: 0;
 }
 
 .name-row {
   display: flex;
   align-items: center;
   gap: 5px;
+  min-width: 0;
 
   .dot {
     width: 6px;
     height: 6px;
     border-radius: 50%;
     flex-shrink: 0;
+    background: var(--text-4);
 
     &.running {
-      background: #52c41a;
-      box-shadow: 0 0 5px rgba(82, 196, 26, 0.5);
-      animation: pulse 2s infinite;
+      background: var(--el-color-success);
+      box-shadow: 0 0 4px var(--el-color-success-light-5);
     }
-    &.stopped { background: #d4d4d4; }
+
+    &.starting,
     &.closing {
-      background: #e6a23c;
-      box-shadow: 0 0 5px rgba(230, 162, 60, 0.5);
-      animation: pulse 1s infinite;
+      background: var(--el-color-warning);
+      box-shadow: 0 0 4px var(--el-color-warning-light-5);
     }
   }
 
   .app-name {
-    font-size: 13px;
+    font-size: 12.5px;
     font-weight: 600;
-    color: var(--el-text-color-primary);
+    color: var(--text-1);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     line-height: 1.3;
+    min-width: 0;
   }
 }
-
-html.dark .name-row .dot.stopped { background: #4b5563; }
 
 .badge {
   font-size: 10px;
   padding: 0 5px;
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   font-weight: 500;
   line-height: 16px;
   white-space: nowrap;
   flex-shrink: 0;
+  color: var(--text-3);
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
 
-  &.type {
-    background: rgba(64, 158, 255, 0.08);
-    color: #409eff;
-    &.static { background: rgba(230, 162, 60, 0.08); color: #e6a23c; }
-  }
   &.group {
-    background: rgba(144, 147, 153, 0.08);
-    color: var(--el-text-color-secondary);
+    max-width: 80px;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 }
 
-html.dark .badge.type { background: rgba(64, 158, 255, 0.12); &.static { background: rgba(230, 162, 60, 0.12); } }
-html.dark .badge.group { background: rgba(144, 147, 153, 0.1); }
+.health {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  font-size: 12px;
+  color: var(--text-3);
+
+  &.healthy { color: var(--el-color-success); }
+  &.unhealthy { color: var(--el-color-danger); }
+  &.pending { color: var(--text-4); }
+}
+
+.health-restarts {
+  font-size: 10px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--el-color-warning-dark-2);
+}
 
 .sub-row {
   display: flex;
@@ -315,94 +379,98 @@ html.dark .badge.group { background: rgba(144, 147, 153, 0.1); }
 
   .sub-item {
     font-size: 11px;
-    color: var(--el-text-color-placeholder);
+    color: var(--text-3);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     min-width: 0;
-    flex-shrink: 1;
 
     &.cmd {
-      font-family: 'SF Mono', 'Consolas', monospace;
-      background: var(--el-fill-color-extra-light);
-      padding: 1px 5px;
+      font-family: var(--font-mono);
+      background: var(--surface-2);
+      padding: 0 4px;
       border-radius: 3px;
-      font-size: 10px;
-      max-width: 180px;
+      line-height: 16px;
+      max-width: 190px;
     }
   }
 }
 
-.more-btn {
-  border: none;
-  background: transparent;
-  cursor: pointer;
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
+.exit-banner {
   display: flex;
   align-items: center;
-  justify-content: center;
-  color: var(--el-text-color-placeholder);
-  transition: all 0.15s;
-  flex-shrink: 0;
-
-  &:hover { background: var(--el-fill-color-light); color: var(--el-text-color-regular); }
-}
-
-.exit-banner {
-  font-size: 10px;
+  gap: 5px;
+  font-size: 11px;
   color: var(--el-color-warning-dark-2);
-  padding: 4px 8px;
-  background: rgba(250, 173, 20, 0.06);
-  border: 1px solid rgba(250, 173, 20, 0.12);
-  border-radius: 5px;
-  line-height: 1.3;
-}
+  padding: 3px 7px;
+  background: var(--el-color-warning-light-9);
+  border: 1px solid var(--el-color-warning-light-8);
+  border-radius: var(--radius-xs);
+  line-height: 1.4;
+  min-width: 0;
 
-html.dark .exit-banner { background: rgba(250, 173, 20, 0.08); }
+  span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .el-icon { flex-shrink: 0; }
+}
 
 .card-stats {
-  border-radius: 5px;
-  padding: 5px 8px;
-  background: var(--el-fill-color-extra-light);
-}
-
-.stats-row {
   display: flex;
-  gap: 10px;
   flex-wrap: wrap;
+  gap: 4px 10px;
   align-items: center;
   font-size: 11px;
+  border-radius: var(--radius-xs);
+  padding: 4px 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+}
 
-  .stat {
-    color: var(--el-text-color-placeholder);
-    white-space: nowrap;
+.stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--text-3);
+  white-space: nowrap;
 
-    b {
-      color: var(--el-text-color-primary);
-      font-family: 'SF Mono', 'Consolas', monospace;
-      font-weight: 600;
+  b {
+    color: var(--text-2);
+    font-family: var(--font-mono);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
 
-      &.cpu { color: var(--el-color-primary); }
-      &.mem { color: var(--el-color-warning); }
-    }
+    &.cpu { color: var(--el-color-primary-dark-2); }
+    &.mem { color: var(--el-color-warning-dark-2); }
+  }
 
-    &.link {
-      color: var(--el-color-primary);
-      text-decoration: none;
-      cursor: pointer;
-      &:hover { text-decoration: underline; }
-    }
+  .stat-k {
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--text-3);
+  }
+
+  &.starting { color: var(--el-color-warning-dark-2); }
+
+  &.link {
+    color: var(--el-color-primary);
+    text-decoration: none;
+    cursor: pointer;
+    &:hover { text-decoration: underline; }
   }
 }
 
 .card-actions {
   display: flex;
-  gap: 4px;
+  gap: 3px;
   align-items: center;
-  padding-top: 5px;
-  border-top: 1px solid var(--el-border-color-extra-light);
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+  margin-top: auto;
 }
 
 .grow { flex: 1; }
@@ -410,9 +478,21 @@ html.dark .exit-banner { background: rgba(250, 173, 20, 0.08); }
 .closing-text {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 4px;
   font-size: 11px;
-  color: var(--el-color-warning);
+  color: var(--el-color-warning-dark-2);
+  white-space: nowrap;
+}
+
+.pending-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  white-space: nowrap;
+  color: var(--el-color-primary-dark-2);
+
+  &.stop { color: var(--el-color-warning-dark-2); }
 }
 
 .btn {
@@ -420,35 +500,47 @@ html.dark .exit-banner { background: rgba(250, 173, 20, 0.08); }
   cursor: pointer;
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  font-size: 11px;
+  justify-content: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--radius-xs);
+  font-size: 11.5px;
   font-weight: 500;
-  padding: 3px 8px;
-  border-radius: 5px;
-  transition: all 0.15s;
   font-family: inherit;
-  line-height: 1.3;
+  line-height: 1;
+  color: var(--text-3);
+  background: transparent;
+  transition: background 0.15s ease, color 0.15s ease;
+
+  &:hover {
+    background: var(--surface-3);
+    color: var(--text-1);
+  }
 
   &.start {
     background: var(--el-color-success);
     color: #fff;
-    &:hover { background: var(--el-color-success-dark-2); }
+
+    &:hover {
+      background: var(--el-color-success-dark-2);
+      color: #fff;
+    }
   }
+
   &.stop {
-    background: rgba(230, 162, 60, 0.08);
+    background: var(--el-color-warning-light-9);
     color: var(--el-color-warning-dark-2);
-    &:hover { background: rgba(230, 162, 60, 0.15); }
+
+    &:hover {
+      background: var(--el-color-warning-light-8);
+      color: var(--el-color-warning-dark-2);
+    }
   }
-  &.kill {
-    background: rgba(245, 108, 108, 0.06);
-    color: var(--el-color-danger);
-    &:hover { background: rgba(245, 108, 108, 0.12); }
-  }
-  &.icon {
-    background: transparent;
-    color: var(--el-text-color-placeholder);
-    padding: 3px 5px;
-    &:hover { background: var(--el-fill-color-light); color: var(--el-text-color-regular); }
+
+  &.ghost {
+    width: 26px;
+    padding: 0;
   }
 }
 </style>

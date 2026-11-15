@@ -1,5 +1,8 @@
 export type AppType = 'Command' | 'StaticServer'
 
+/** 就绪 / 健康探测方式。None 不探测；Log 仅用于启动就绪（关键字匹配） */
+export type ReadyCheckKind = 'None' | 'Tcp' | 'Http' | 'Log'
+
 export interface ProxyRule {
   path: string
   target: string
@@ -12,6 +15,8 @@ export interface StaticServerConfig {
   spa_mode: boolean
   index_file: string
   proxy_rules: ProxyRule[]
+  /** 是否允许同网段访问；默认仅监听 127.0.0.1 */
+  allow_lan: boolean
 }
 
 export interface AppConfig {
@@ -32,6 +37,17 @@ export interface AppConfig {
   watch_restart: boolean
   watch_dirs: string[] | null
   exit_restart: boolean
+  /** 启动就绪探测：批量启动时等上一个真正就绪再起下一个 */
+  ready_check: ReadyCheckKind
+  ready_check_value: string | null
+  ready_timeout_secs: number
+  /** 运行期健康检查：连续失败达到阈值后自动重启 */
+  health_check: ReadyCheckKind
+  health_check_value: string | null
+  health_interval_secs: number
+  health_failure_threshold: number
+  /** 健康检查触发的自动重启上限（每小时，0 表示不限制） */
+  max_health_restarts: number
 }
 
 export interface ProcessInfo {
@@ -40,6 +56,8 @@ export interface ProcessInfo {
   memory_bytes: number
   memory_mb: number
   status: string
+  /** 整棵进程树的进程数量（CPU / 内存为该树内进程的合计值） */
+  process_count: number
 }
 
 export interface LogEntry {
@@ -52,9 +70,10 @@ export interface AppInstance {
   config: AppConfig
   pid: number | null
   running: boolean
+  /** 配置了就绪探测时：探测通过前为 false，界面显示"启动中" */
+  ready: boolean
   process_info: ProcessInfo | null
   started_at: number | null
-  logs: LogEntry[] | null
   server_port: number | null
   exit_reason: string | null
   /** 已发送停止信号、等待进程退出 */
@@ -83,6 +102,14 @@ export interface AddAppParams {
   watch_restart?: boolean | null
   watch_dirs?: string[] | null
   exit_restart?: boolean | null
+  ready_check?: ReadyCheckKind | null
+  ready_check_value?: string | null
+  ready_timeout_secs?: number | null
+  health_check?: ReadyCheckKind | null
+  health_check_value?: string | null
+  health_interval_secs?: number | null
+  health_failure_threshold?: number | null
+  max_health_restarts?: number | null
 }
 
 export interface UpdateAppParams {
@@ -102,6 +129,14 @@ export interface UpdateAppParams {
   watch_restart?: boolean | null
   watch_dirs?: string[] | null
   exit_restart?: boolean | null
+  ready_check?: ReadyCheckKind | null
+  ready_check_value?: string | null
+  ready_timeout_secs?: number | null
+  health_check?: ReadyCheckKind | null
+  health_check_value?: string | null
+  health_interval_secs?: number | null
+  health_failure_threshold?: number | null
+  max_health_restarts?: number | null
 }
 
 export interface SystemInfo {
@@ -109,6 +144,16 @@ export interface SystemInfo {
   total_memory_gb: number
   used_memory_gb: number
   memory_usage_percent: number
+}
+
+/** 后台健康检查快照，仅运行期存在 */
+export interface HealthInfo {
+  healthy: boolean
+  consecutive_failures: number
+  /** Unix 秒；0 表示尚未执行第一次检查 */
+  last_check_at: number
+  restarts_last_hour: number
+  last_restart_at: number | null
 }
 
 export interface ProcessItem {

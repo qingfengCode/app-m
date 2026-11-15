@@ -1,10 +1,27 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Tauri + Vue + Typescript App</title>
+    <meta name="color-scheme" content="light dark" />
+    <meta name="description" content="App-M 本地应用与服务管理器" />
+    <title>App-M</title>
+    <style>
+      html { background: #f4f5f7; }
+      html.dark { background: #0b0c0e; }
+    </style>
+    <script>
+      (function () {
+        try {
+          if (localStorage.getItem('app-manager-theme') === 'dark') {
+            document.documentElement.classList.add('dark')
+          }
+        } catch (e) {
+          /* localStorage 不可用时保持浅色主题 */
+        }
+      })()
+    </script>
   </head>
 
   <body>

@@ -1,7 +1,9 @@
 mod commands;
 mod job_object;
 mod models;
+mod monitor;
 mod static_server;
+mod tools;
 
 use models::AppState;
 use tauri::menu::{Menu, MenuItem};
@@ -21,6 +23,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         // 单实例：窗口关闭只是隐藏到托盘，防止用户再次启动快捷方式时出现第二个进程
         // 同时操作同一份配置文件互相覆盖，导致配置"丢失"
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -31,13 +34,29 @@ pub fn run() {
             }
         }))
         .setup(|app| {
-            let home = app
-                .path()
-                .home_dir()
-                .expect("failed to resolve home dir");
-            let data_dir = home.join(".app-m").to_string_lossy().to_string();
+            // 配置目录解析失败（例如受限环境下没有 USERPROFILE）时逐级回退，
+            // 而不是让整个程序在启动阶段 panic
+            let mut fallback_note: Option<std::path::PathBuf> = None;
+            let data_dir = match app.path().home_dir() {
+                Ok(home) => home.join(".app-m"),
+                Err(_) => {
+                    let fallback = std::env::var_os("USERPROFILE")
+                        .map(std::path::PathBuf::from)
+                        .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))
+                        .unwrap_or_else(std::env::temp_dir);
+                    fallback_note = Some(fallback.clone());
+                    fallback.join(".app-m")
+                }
+            };
+            let data_dir = data_dir.to_string_lossy().to_string();
 
             std::fs::create_dir_all(&data_dir).ok();
+            if let Some(path) = fallback_note.as_ref() {
+                crate::models::append_error_log(
+                    std::path::Path::new(&data_dir),
+                    &format!("无法解析用户主目录，配置文件改存 {:?}", path),
+                );
+            }
 
             app.manage(AppState::new(data_dir));
 
@@ -76,6 +95,10 @@ pub fn run() {
                 })
                 .build(app)?;
 
+            // 常驻监控任务：退出检测、自动重启、指标采样、就绪探测与健康检查都在
+            // 后端执行，不再依赖前端轮询，因此隐藏到托盘或 WebView 异常都不影响管理能力
+            monitor::start_monitor(app.handle().clone());
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -94,20 +117,22 @@ pub fn run() {
             commands::get_groups,
             commands::export_config,
             commands::import_config,
-            commands::refresh_all,
-            commands::get_process_info,
+            monitor::refresh_all,
+            monitor::get_health_states,
             commands::get_app_logs,
             commands::clear_app_logs,
+            commands::open_log_dir,
+            commands::open_app_work_dir,
             commands::get_monitoring,
             commands::toggle_monitoring,
             commands::get_metrics,
             commands::get_system_info,
-            commands::tool_find_process,
-            commands::tool_find_port,
-            commands::tool_kill_pid,
-            commands::tool_read_hosts,
-            commands::tool_write_hosts,
-            commands::tool_flush_dns,
+            tools::tool_find_process,
+            tools::tool_find_port,
+            tools::tool_kill_pid,
+            tools::tool_read_hosts,
+            tools::tool_write_hosts,
+            tools::tool_flush_dns,
         ])
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {

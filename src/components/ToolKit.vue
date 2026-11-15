@@ -4,8 +4,9 @@ import { invoke } from '@tauri-apps/api/core'
 
 defineOptions({ name: 'ToolKit' })
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { errorMessage } from '../utils/error'
 import { Search, Delete, Position, RefreshRight, Plus } from '@element-plus/icons-vue'
-import type { CommandResult, ProcessItem, PortMapping, HostsEntry } from '../App'
+import type { CommandResult, ProcessItem, PortMapping, HostsEntry } from '../types/app'
 
 defineProps<{
   visible: boolean
@@ -119,8 +120,8 @@ async function loadHosts() {
     } else {
       ElMessage.error(res.msg || '读取 hosts 文件失败')
     }
-  } catch (e: any) {
-    ElMessage.error(typeof e === 'string' ? e : (e?.message || '读取 hosts 文件失败'))
+  } catch (e: unknown) {
+    ElMessage.error(errorMessage(e, '读取 hosts 文件失败'))
   } finally {
     hostsLoading.value = false
   }
@@ -200,8 +201,9 @@ function cancelHostsEdit() {
   loadHosts()
 }
 
-function handleTabChange(tab: string) {
-  if (tab === 'hosts' && hostsEntries.value.length === 0) {
+// el-tabs 的 tab-change 事件参数是 string | number，这里统一成字符串再比较
+function handleTabChange(tab: string | number) {
+  if (String(tab) === 'hosts' && hostsEntries.value.length === 0) {
     loadHosts()
   }
 }
@@ -215,12 +217,12 @@ function handleClose() {
   <el-dialog
     :model-value="visible"
     title="系统工具箱"
-    width="680px"
+    class="app-dialog dialog-flex toolkit-dialog"
+    width="760px"
     @close="handleClose"
     destroy-on-close
-    top="6vh"
   >
-    <el-tabs v-model="activeTab" @tab-change="handleTabChange">
+    <el-tabs v-model="activeTab" class="app-tabs toolkit-tabs" @tab-change="handleTabChange">
       <el-tab-pane label="查找进程" name="process">
         <div class="tool-row">
           <el-input
@@ -228,23 +230,21 @@ function handleClose() {
             placeholder="输入进程名关键词，如 node、java、nginx"
             clearable
             @keyup.enter="findProcess"
-          >
-            <template #prefix><el-icon><Search /></el-icon></template>
-          </el-input>
+          />
           <el-button type="primary" :icon="Search" :loading="processLoading" @click="findProcess">搜索</el-button>
         </div>
-        <el-table :data="processResults" max-height="360" stripe size="small" v-loading="processLoading" class="tool-table">
-          <el-table-column prop="pid" label="PID" width="90" />
+        <el-table :data="processResults" size="small" v-loading="processLoading" class="app-table tool-table">
+          <el-table-column prop="pid" label="PID" width="90" class-name="cell-num" />
           <el-table-column prop="name" label="进程名" min-width="160" show-overflow-tooltip />
-          <el-table-column prop="cpu_usage" label="CPU%" width="80" align="right">
+          <el-table-column prop="cpu_usage" label="CPU%" width="80" align="right" class-name="cell-num">
             <template #default="{ row }">{{ row.cpu_usage.toFixed(2) }}%</template>
           </el-table-column>
-          <el-table-column prop="memory_mb" label="内存" width="90" align="right">
+          <el-table-column prop="memory_mb" label="内存" width="90" align="right" class-name="cell-num">
             <template #default="{ row }">{{ row.memory_mb.toFixed(1) }}MB</template>
           </el-table-column>
-          <el-table-column label="操作" width="80" align="center">
+          <el-table-column label="操作" width="70" align="center">
             <template #default="{ row }">
-              <el-button type="danger" size="small" :icon="Delete" circle @click="handleKill(row.pid)" />
+              <el-button link type="danger" size="small" @click="handleKill(row.pid)">终止</el-button>
             </template>
           </el-table-column>
         </el-table>
@@ -263,15 +263,15 @@ function handleClose() {
           />
           <el-button type="primary" :icon="Search" :loading="portLoading" @click="findPort">查找</el-button>
         </div>
-        <el-table :data="portResults" max-height="360" stripe size="small" v-loading="portLoading" class="tool-table">
+        <el-table :data="portResults" size="small" v-loading="portLoading" class="app-table tool-table">
           <el-table-column prop="protocol" label="协议" width="70" />
-          <el-table-column prop="local_addr" label="本地地址" min-width="180" />
+          <el-table-column prop="local_addr" label="本地地址" min-width="180" class-name="cell-num" />
           <el-table-column prop="state" label="状态" width="130" show-overflow-tooltip />
-          <el-table-column prop="pid" label="PID" width="80" />
+          <el-table-column prop="pid" label="PID" width="80" class-name="cell-num" />
           <el-table-column prop="process_name" label="进程名" width="120" show-overflow-tooltip />
-          <el-table-column label="操作" width="80" align="center">
+          <el-table-column label="操作" width="70" align="center">
             <template #default="{ row }">
-              <el-button type="danger" size="small" :icon="Delete" circle @click="handleKill(row.pid)" />
+              <el-button link type="danger" size="small" @click="handleKill(row.pid)">终止</el-button>
             </template>
           </el-table-column>
         </el-table>
@@ -289,14 +289,14 @@ function handleClose() {
             />
             <el-button type="danger" :icon="Delete" :loading="killLoading" @click="handleKill()">终止进程</el-button>
           </div>
-          <div class="kill-tip">
+          <div class="tool-tip">
             <el-icon><Position /></el-icon>
             <span>输入进程 PID 强制终止，将同时终止该进程的所有子进程</span>
           </div>
         </div>
       </el-tab-pane>
 
-      <el-tab-pane label="Hosts管理" name="hosts">
+      <el-tab-pane label="Hosts 管理" name="hosts">
         <div class="hosts-actions">
           <div class="hosts-add-row">
             <el-input v-model="hostsAddForm.ip" placeholder="IP 地址，如 127.0.0.1" style="width: 180px" />
@@ -305,13 +305,13 @@ function handleClose() {
           </div>
           <div class="hosts-toolbar">
             <el-button size="small" :icon="RefreshRight" :loading="hostsLoading" @click="loadHosts">刷新</el-button>
-            <el-button size="small" @click="flushDns">刷新DNS缓存</el-button>
-            <div style="flex: 1" />
+            <el-button size="small" @click="flushDns">刷新 DNS 缓存</el-button>
+            <div class="spacer" />
             <el-button v-if="hostsEditing" size="small" @click="cancelHostsEdit">取消</el-button>
             <el-button v-if="hostsEditing" type="primary" size="small" :loading="hostsSaving" @click="saveHosts">保存</el-button>
           </div>
         </div>
-        <el-table :data="hostsEntries" max-height="320" stripe size="small" v-loading="hostsLoading" class="tool-table">
+        <el-table :data="hostsEntries" size="small" v-loading="hostsLoading" class="app-table tool-table">
           <el-table-column prop="ip" label="IP 地址" width="160">
             <template #default="{ row }">
               <span :class="{ 'hosts-disabled': !row.enabled }">{{ row.ip }}</span>
@@ -333,11 +333,11 @@ function handleClose() {
           </el-table-column>
           <el-table-column label="操作" width="70" align="center">
             <template #default="{ $index }">
-              <el-button type="danger" size="small" :icon="Delete" circle @click="removeHostsEntry($index)" />
+              <el-button link type="danger" size="small" @click="removeHostsEntry($index)">删除</el-button>
             </template>
           </el-table-column>
         </el-table>
-        <div class="hosts-tip">
+        <div class="tool-tip">
           <el-icon><Position /></el-icon>
           <span>修改 hosts 文件需要管理员权限运行本程序，修改后会自动备份原文件</span>
         </div>
@@ -351,85 +351,91 @@ function handleClose() {
 </template>
 
 <style scoped lang="scss">
-:deep(.el-dialog__header) {
-  padding: 16px 24px 12px;
-  border-bottom: 1px solid var(--el-border-color-extra-light);
-  margin-right: 0;
-}
+.toolkit-tabs {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
 
-:deep(.el-dialog__body) {
-  padding: 16px 24px;
-}
+  :deep(.el-tabs__header) {
+    flex-shrink: 0;
+  }
 
-:deep(.el-dialog__footer) {
-  padding: 12px 24px;
-  border-top: 1px solid var(--el-border-color-extra-light);
-}
-
-:deep(.el-tabs__nav-wrap::after) {
-  height: 1px;
+  :deep(.el-tabs__content) {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding-right: 4px;
+    padding-bottom: 4px;
+  }
 }
 
 .tool-row {
   display: flex;
-  gap: 10px;
-  margin-bottom: 14px;
+  gap: 8px;
+  margin-bottom: 12px;
 
-  .el-input, .el-input-number {
+  .el-input,
+  .el-input-number {
     flex: 1;
+  }
+
+  .el-input-number {
+    flex: 0 0 200px;
   }
 }
 
 .tool-table {
   width: 100%;
-  border-radius: 8px;
-  overflow: hidden;
 }
 
 .kill-section {
-  .kill-tip {
-    display: flex;
-    align-items: center;
-    gap: 6px;
+  .tool-tip {
     margin-top: 12px;
-    padding: 10px 14px;
-    background: var(--el-color-warning-light-9);
-    border-radius: 8px;
-    font-size: 12.5px;
-    color: var(--el-text-color-secondary);
   }
 }
 
-.hosts-actions {
-  margin-bottom: 14px;
-
-  .hosts-add-row {
-    display: flex;
-    gap: 10px;
-    margin-bottom: 10px;
-  }
-
-  .hosts-toolbar {
-    display: flex;
-    gap: 8px;
-    align-items: center;
-  }
-}
-
-.hosts-disabled {
-  color: var(--el-text-color-placeholder);
-  text-decoration: line-through;
-}
-
-.hosts-tip {
+.tool-tip {
   display: flex;
   align-items: center;
   gap: 6px;
   margin-top: 12px;
-  padding: 10px 14px;
+  padding: 9px 12px;
   background: var(--el-color-warning-light-9);
-  border-radius: 8px;
-  font-size: 12.5px;
-  color: var(--el-text-color-secondary);
+  border: 1px solid var(--el-color-warning-light-8);
+  border-radius: var(--radius-sm);
+  font-size: 11.5px;
+  color: var(--text-3);
+  line-height: 1.5;
+
+  .el-icon {
+    flex-shrink: 0;
+    color: var(--el-color-warning-dark-2);
+  }
+}
+
+.hosts-actions {
+  margin-bottom: 12px;
+
+  .hosts-add-row {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+
+  .hosts-toolbar {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+}
+
+.spacer {
+  flex: 1;
+}
+
+.hosts-disabled {
+  color: var(--text-4);
+  text-decoration: line-through;
 }
 </style>
