@@ -7,8 +7,6 @@
 [![CI](https://github.com/qingfengCode/app-m/actions/workflows/ci.yml/badge.svg)](https://github.com/qingfengCode/app-m/actions/workflows/ci.yml)
 ![version](https://img.shields.io/badge/version-0.1.8-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078d4)
-![tauri](https://img.shields.io/badge/Tauri-2-24c8db)
-![vue](https://img.shields.io/badge/Vue-3-42b883)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
 <img src="docs/screenshots/main-window.png" alt="App-M 主界面" />
@@ -27,7 +25,7 @@
 
 > 截图中为演示数据，仅用于展示界面效果。
 
-**目录**：[界面预览](#界面预览) · [功能特性](#功能特性) · [技术栈](#技术栈) · [环境要求](#环境要求) · [快速开始](#快速开始) · [代码检查](#代码检查) · [打包发版](#打包发版) · [使用说明](#使用说明) · [项目结构](#项目结构) · [代码约定](#代码约定) · [常见问题](#常见问题) · [数据存储](#数据存储) · [许可证](#许可证)
+**目录**：[界面预览](#界面预览) · [功能特性](#功能特性) · [下载安装](#下载安装) · [使用说明](#使用说明) · [常见问题](#常见问题) · [数据存储](#数据存储) · [许可证](#许可证)
 
 ## 功能特性
 
@@ -50,7 +48,7 @@
 
 ### 后台常驻监控
 
-- 退出检测、自动重启、指标采样全部在 Rust 后台任务中执行（每 2 秒一轮）
+- 退出检测、自动重启、指标采样全部在后台任务中执行（每 2 秒一轮）
 - 窗口缩到托盘、界面没打开，都不影响监控与自动重启能力
 - 托盘菜单提供「显示主窗口 / 退出」
 
@@ -72,13 +70,13 @@
 - 记录进程创建时间用于校验 PID 身份，避免 Windows 回收 PID 后误操作到无关进程
 - 强制关闭调用 `taskkill /F /T` 结束整棵子进程树，不留孤儿进程
 - 普通停止会先尝试优雅关闭；控制台进程没有窗口可接收关闭信号时，自动回退为结束整棵进程树，不需要再手动强制关闭
-- 子进程统一纳入 Windows Job Object，App-M 退出时随之下线，不在后台留下无人管理的服务
+- 子进程由系统统一托管，App-M 退出时随之下线，不在后台留下无人管理的服务
 
 ### 静态服务器
 
 内置静态文件服务器，不用为了预览一份前端产物再去装 `serve` / `http-server`：
 
-- 支持 SPA 模式与反向代理规则（类似 Vite 的 proxy 配置）
+- 支持 SPA 模式与反向代理规则（类似常见开发工具的 proxy 配置）
 - 流式响应文件，完整支持单区间 `Range` / `ETag` 条件请求（304）/ `HEAD`，托管大文件时内存占用与文件大小无关
 - 反向代理透传 3xx 与多值响应头（`Set-Cookie` 不再丢失）、保留尾部斜杠、支持 WebSocket 子协议与鉴权头转发，请求体流式转发
 - **默认只监听 127.0.0.1**，需要同网段访问时在应用设置里打开「局域网访问」
@@ -110,78 +108,11 @@
 - 应用配置保存于 `~/.app-m/apps.json`，支持配置导入 / 导出
 - 重新打开时按 PID + 进程创建时间校验应用是否仍在运行，并回填历史日志
 
-## 技术栈
+## 下载安装
 
-| 部分 | 技术 |
-| ---- | ---- |
-| 桌面框架 | Tauri 2 |
-| 前端 | Vue 3 (`<script setup>`) + TypeScript |
-| UI 组件 | Element Plus |
-| 构建工具 | Vite 6 |
-| 后端 | Rust（axum、sysinfo、notify、serde） |
-
-## 环境要求
-
-- Windows 10 / 11
-- Node.js 18+ 与 npm
-- Rust（stable）与 Cargo
-- WebView2 运行时（Windows 11 已内置；Windows 10 可能需要单独安装）与 MSVC Build Tools
-
-## 快速开始
-
-```bash
-# 安装依赖
-npm install
-
-# 启动桌面应用（开发模式，自动带上 Vite 开发服务器）
-npm run tauri dev
-
-# 仅启动前端开发服务器
-npm run dev
-```
-
-构建：
-
-```bash
-npm run build         # 前端类型检查 + 打包前端资源
-npm run tauri build   # 构建桌面应用与安装包
-```
-
-## 代码检查
-
-```bash
-npm run lint         # 前端类型检查（vue-tsc）
-npm run fmt:check    # Rust 格式检查（cargo fmt）
-npm run clippy       # Rust 静态检查（clippy -D warnings）
-npm run test         # Rust 单元测试
-npm run test:scripts # 构建脚本的单元测试（node --test）
-
-npm run check        # 以上全部跑一遍，提交前建议执行
-```
-
-CI（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）会执行同样的检查，前后端分开跑。
-
-## 打包发版
-
-版本号同时存在于 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`，
-且 Tauri 在构建时读取它写入安装包，因此必须**先升版本再打包**：同版本号的安装包在 Windows 上无法覆盖安装。
-`npm run release` 把这两步合成一条命令：
-
-```bash
-npm run release                  # 末位 +1（0.1.3 → 0.1.4）后打包
-npm run release -- minor         # 中间位 +1（0.1.3 → 0.2.0）
-npm run release -- major         # 首位 +1（0.1.3 → 1.0.0）
-npm run release -- 1.0.0         # 指定版本号后打包
-npm run release -- --no-bump     # 不改版本，直接打包
-npm run release -- --check       # 打包前先跑 npm run check
-npm run release -- --dry-run     # 只打印将要执行的动作
-```
-
-打包完成后会列出主程序与安装包的路径、大小和 md5。只想改版本号不打包时用：
-
-```bash
-npm run version:set -- 0.1.3
-```
+- 前往 [Releases](https://github.com/qingfengCode/app-m/releases) 页面下载最新版安装包，推荐 `-setup.exe`（也提供 `.msi`）
+- 系统要求：Windows 10 / 11
+- 升级：直接运行新版本安装包覆盖安装即可。注意版本号相同的安装包无法覆盖旧版本，升级请确认版本号已更新
 
 ## 使用说明
 
@@ -190,32 +121,6 @@ npm run version:set -- 0.1.3
 3. 「关闭」发送优雅关闭信号；进程不响应时用「强制关闭」结束整棵进程树。
 4. 需要服务挂掉后自动拉起，在应用设置里打开「退出自动重启」；需要改代码即生效，打开「文件变更自动重启」。
 5. 顶部工具栏可切换视图与主题、导入导出配置，或进入系统工具箱处理进程 / 端口 / Hosts 问题。
-
-## 项目结构
-
-```
-src/                    前端（Vue 3）
-  components/           应用卡片 / 列表项 / 配置弹窗 / 日志 / 监控图表 / 工具箱
-  composables/          卡片与列表共用的展示字段
-  types/                与后端对齐的类型定义
-src-tauri/src/          后端（Rust）
-  commands.rs           Tauri 命令入口与业务编排
-  monitor.rs            后台监控：退出检测、健康检查、指标采样、自动重启
-  static_server.rs      静态文件服务器与反向代理
-  tools.rs              进程 / 端口 / Hosts 等系统工具箱实现
-  models.rs             应用配置、日志环形缓冲、持久化
-  job_object.rs         Windows Job Object 进程树管理
-scripts/                版本同步与发版打包脚本
-docs/screenshots/       README 配图
-```
-
-## 代码约定
-
-- 文本文件统一 UTF-8 + LF（见 `.editorconfig` / `.gitattributes`），Rust 用 4 空格、前端用 2 空格。
-- 提交前 `npm run check` 必须通过。
-- 命令错误返回约定见 `src-tauri/src/commands.rs` 顶部注释：
-  可预期的业务失败用 `Ok(CommandResult::error(..))`，意外的基础设施失败才用 `Err(String)`。
-- release 版是无控制台的 GUI 程序，诊断信息一律写入 `~/.app-m/error.log`（不要用 `eprintln!`）。
 
 ## 常见问题
 
