@@ -78,7 +78,7 @@ fn read_process_io(_pid: u32) -> (u64, u64) {
 /// `cmd /C <命令>` 会派生出 cmd.exe → 真实进程 → 其子进程的包装结构，
 /// 资源聚合与存活判定都必须看整棵树，只看单进程会严重低估（`npm run dev`
 /// 这类一个命令拉起多个 node 的场景尤其明显）。
-fn collect_tree(sys: &sysinfo::System, root: Pid) -> Vec<Pid> {
+pub(crate) fn collect_tree(sys: &sysinfo::System, root: Pid) -> Vec<Pid> {
     let mut tree = vec![root];
     let mut frontier = vec![root];
     // 防御异常的父子结构（例如 PID 复用导致的成环），限制遍历规模
@@ -952,7 +952,7 @@ async fn refresh_state(app: &AppHandle, state: &State<'_, AppState>) {
                 "info",
                 "退出自动重启：重新启动进程...",
             );
-            if spawn_and_track_unlocked(state, rid, "自动重启") {
+            if spawn_and_track_unlocked(state, rid, "自动重启").is_none() {
                 push_to_buffer(&state.log_buffers, rid, "info", "退出自动重启成功");
             } else {
                 push_to_buffer(&state.log_buffers, rid, "error", "退出自动重启失败");
@@ -1043,7 +1043,7 @@ async fn restart_app_internal(
     state.children.lock().unwrap().remove(id);
     stop_file_watcher(state, id);
     tokio::time::sleep(Duration::from_millis(500)).await;
-    if spawn_and_track_unlocked(state, id, "健康检查重启") {
+    if spawn_and_track_unlocked(state, id, "健康检查重启").is_none() {
         start_file_watcher(state, app, id);
         Ok(())
     } else {

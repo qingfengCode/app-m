@@ -27,6 +27,7 @@ dist-ssr
 .trae/
 .dbg/
 .doc/
+.zcode/
 
 # Rust / Cargo build artifacts
 probe_sysinfo*

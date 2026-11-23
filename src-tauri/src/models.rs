@@ -1,4 +1,5 @@
 use crate::job_object::JobObject;
+use crate::tools::PortMapping;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::process::Child;
@@ -124,6 +125,45 @@ pub struct ProcessInfo {
     /// 整棵子进程树里的进程数量（含主进程）。聚合后的 CPU / 内存覆盖这些进程
     #[serde(default)]
     pub process_count: u32,
+}
+
+/// 「运行信息」弹窗里进程树中的一条进程明细
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppProcessEntry {
+    pub pid: u32,
+    pub name: String,
+    pub cpu_usage: f32,
+    pub memory_mb: f64,
+}
+
+/// 应用进程树的 TCP 连接按状态汇总的一条计数
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectionStat {
+    pub state: String,
+    pub count: u32,
+}
+
+/// 应用实时运行信息（get_app_runtime_info 的返回体）：
+/// 进程树明细、监听端口与 TCP 连接统计
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppRuntimeInfo {
+    pub processes: Vec<AppProcessEntry>,
+    pub ports: Vec<PortMapping>,
+    pub connections: Vec<ConnectionStat>,
+}
+
+/// 批量启动中一个失败条目：哪个应用、为什么失败
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StartFailure {
+    pub name: String,
+    pub reason: String,
+}
+
+/// 批量启动（全部启动 / 随管理器启动）的结果汇总
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchStartResult {
+    pub started: Vec<String>,
+    pub failed: Vec<StartFailure>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

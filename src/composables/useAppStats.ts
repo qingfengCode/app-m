@@ -1,6 +1,9 @@
 import { computed } from 'vue'
 import type { AppInstance } from '../types/app'
 
+/** 就绪状态：none 未配置探测；pending 等待探测；ready 已就绪；timeout 超过等待时间仍未通过 */
+export type ReadyState = 'none' | 'pending' | 'ready' | 'timeout'
+
 /** 运行时长格式化（纯函数，便于单测与复用） */
 export function formatDuration(startedAt: number | null | undefined, nowSecs = Math.floor(Date.now() / 1000)): string {
   if (!startedAt) return '-'
@@ -44,6 +47,21 @@ export function useAppStats(getApp: () => AppInstance) {
 
   const runningDuration = computed(() => formatDuration(getApp().started_at))
 
+  // 与后端 ready_wait_timed_out 同口径：超过配置等待时间仍未通过就切换为「未就绪」，
+  // 否则探测配置写错的应用会永远显示「启动中」，与进程实际在跑的状态矛盾
+  const readyState = computed<ReadyState>(() => {
+    const app = getApp()
+    if (app.config.ready_check === 'None') return 'none'
+    if (app.ready) return 'ready'
+    if (
+      app.started_at &&
+      Math.floor(Date.now() / 1000) - app.started_at > app.config.ready_timeout_secs
+    ) {
+      return 'timeout'
+    }
+    return 'pending'
+  })
+
   const serverUrl = computed(() => {
     const app = getApp()
     if (app.config.app_type === 'StaticServer') {
@@ -53,5 +71,5 @@ export function useAppStats(getApp: () => AppInstance) {
     return app.config.url || null
   })
 
-  return { isStaticServer, cpuText, memoryText, runningDuration, serverUrl }
+  return { isStaticServer, cpuText, memoryText, runningDuration, serverUrl, readyState }
 }

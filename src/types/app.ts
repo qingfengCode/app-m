@@ -86,6 +86,18 @@ export interface CommandResult<T> {
   msg: string
 }
 
+/** 批量启动中一个失败条目：哪个应用、为什么失败 */
+export interface StartFailure {
+  name: string
+  reason: string
+}
+
+/** 批量启动（全部启动 / 随管理器启动）的结果汇总 */
+export interface BatchStartResult {
+  started: string[]
+  failed: StartFailure[]
+}
+
 export interface AddAppParams {
   name: string
   app_type?: AppType | null
@@ -171,6 +183,27 @@ export interface PortMapping {
   pid: number
   process_name: string
   state: string
+}
+
+/** 「运行信息」弹窗里进程树中的一条进程明细 */
+export interface AppProcessEntry {
+  pid: number
+  name: string
+  cpu_usage: number
+  memory_mb: number
+}
+
+/** 应用进程树的 TCP 连接按状态汇总的一条计数 */
+export interface ConnectionStat {
+  state: string
+  count: number
+}
+
+/** 应用实时运行信息（get_app_runtime_info 返回体） */
+export interface AppRuntimeInfo {
+  processes: AppProcessEntry[]
+  ports: PortMapping[]
+  connections: ConnectionStat[]
 }
 
 export interface MetricPoint {

@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { MoreFilled, Edit, Delete, VideoPlay, SwitchButton, CloseBold, Document, RefreshRight, Link, TrendCharts, CopyDocument, Loading, WarningFilled, CircleCheckFilled, Clock, FolderOpened } from '@element-plus/icons-vue'
+import { MoreFilled, Edit, Delete, VideoPlay, SwitchButton, CloseBold, Document, RefreshRight, Link, TrendCharts, CopyDocument, Loading, WarningFilled, CircleCheckFilled, Clock, FolderOpened, InfoFilled } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import type { AppInstance, HealthInfo } from '../types/app'
 import { useAppStats } from '../composables/useAppStats'
 import { openAppWorkDir } from '../utils/openWorkDir'
 import AppLogDialog from './AppLogDialog.vue'
+import AppInfoDialog from './AppInfoDialog.vue'
 import MonitorChart from './MonitorChart.vue'
 
 const props = defineProps<{
@@ -33,8 +34,9 @@ const emit = defineEmits<{
 
 const logVisible = ref(false)
 const monitorVisible = ref(false)
+const infoVisible = ref(false)
 
-const { isStaticServer, cpuText, memoryText, runningDuration, serverUrl } = useAppStats(
+const { isStaticServer, cpuText, memoryText, runningDuration, serverUrl, readyState } = useAppStats(
   () => props.app
 )
 
@@ -51,7 +53,8 @@ const workDirLabel = computed(() => isStaticServer.value ? '打开文件目录' 
 const statusDot = computed(() => {
   if (props.app.stopping) return 'closing'
   if (!props.app.running) return 'stopped'
-  if (props.app.config.ready_check !== 'None' && !props.app.ready) return 'starting'
+  if (readyState.value === 'timeout') return 'notready'
+  if (readyState.value === 'pending') return 'starting'
   return 'running'
 })
 
@@ -154,7 +157,14 @@ async function openInBrowser() {
         <span class="metric"><span class="metric-k">CPU</span><b class="cpu">{{ cpuText }}</b></span>
         <span class="metric"><span class="metric-k">MEM</span><b class="mem">{{ memoryText }}</b></span>
         <span class="metric" v-if="app.process_info && app.process_info.process_count > 1">×{{ app.process_info.process_count }}</span>
-        <span class="metric starting" v-if="app.config.ready_check !== 'None' && !app.ready">启动中…</span>
+        <span class="metric starting" v-if="readyState === 'pending'">启动中…</span>
+        <el-tooltip
+          v-else-if="readyState === 'timeout'"
+          content="就绪探测超时：进程在运行，但探测一直未通过，请检查探测配置"
+          placement="top"
+        >
+          <span class="metric notready">未就绪</span>
+        </el-tooltip>
       </template>
       <span class="metric muted" v-else>已停止</span>
     </div>
@@ -199,6 +209,9 @@ async function openInBrowser() {
             <el-dropdown-item v-if="app.running && app.config.app_type === 'Command'" @click="monitorVisible = true">
               <el-icon><TrendCharts /></el-icon> 监控
             </el-dropdown-item>
+            <el-dropdown-item v-if="app.running" @click="infoVisible = true">
+              <el-icon><InfoFilled /></el-icon> 运行信息
+            </el-dropdown-item>
             <el-dropdown-item v-if="app.running" @click="emit('restart', app.config.id)">
               <el-icon><RefreshRight /></el-icon> 重启
             </el-dropdown-item>
@@ -221,6 +234,7 @@ async function openInBrowser() {
   </div>
 
   <AppLogDialog v-model:visible="logVisible" :app="app" />
+  <AppInfoDialog v-model:visible="infoVisible" :app="app" />
   <MonitorChart v-model:visible="monitorVisible" :app-id="app.config.id" :app-name="app.config.name" />
 </template>
 
@@ -281,6 +295,11 @@ async function openInBrowser() {
   &.starting {
     background: var(--el-color-warning);
     box-shadow: 0 0 4px var(--el-color-warning-light-5);
+  }
+
+  &.notready {
+    background: var(--el-color-danger);
+    box-shadow: 0 0 4px var(--el-color-danger-light-5);
   }
 
   &.closing {
@@ -397,6 +416,7 @@ async function openInBrowser() {
 
   &.muted { color: var(--text-4); }
   &.starting { color: var(--el-color-warning-dark-2); }
+  &.notready { color: var(--el-color-danger-dark-2); cursor: help; }
 }
 
 .col-actions {

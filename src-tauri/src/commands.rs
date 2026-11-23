@@ -14,16 +14,18 @@
 //! 当前实现里命令返回值只有上述两种写法，内部辅助函数（如 validate_probe_config）
 //! 可以用 `Result<(), String>` 传递消息，由调用方转成 `CommandResult::error`。
 use crate::models::{
-    now_ts, AddAppParams, AppConfig, AppInstance, AppState, AppType, CommandResult, LogEntry,
-    LogSink, MetricPoint, PersistData, ReadyCheckKind, StaticServerConfig, SystemInfo,
-    UpdateAppParams, UpdateSortOrderParams, MAX_LOGS,
+    now_ts, AddAppParams, AppConfig, AppInstance, AppProcessEntry, AppRuntimeInfo, AppState,
+    AppType, BatchStartResult, CommandResult, ConnectionStat, LogEntry, LogSink, MetricPoint,
+    PersistData, ReadyCheckKind, StartFailure, StaticServerConfig, SystemInfo, UpdateAppParams,
+    UpdateSortOrderParams, MAX_LOGS,
 };
-use crate::monitor::wait_ready;
+use crate::monitor::{collect_tree, wait_ready};
 use crate::static_server;
+use crate::tools::{self, PortMapping};
 use notify::{
     Config as NotifyConfig, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -315,6 +317,10 @@ fn resolve_real_process(root_pid: u32) -> u32 {
     root_pid
 }
 
+/// 启动进程并登记跟踪信息。
+///
+/// 返回 `None` 表示启动成功；`Some(错误原因)` 表示 spawn 失败（如命令或工作目录不存在），
+/// 同时失败原因会写入 `instance.exit_reason`，让卡片横幅与启动弹窗都能直接看到。
 fn spawn_and_track(
     instance: &mut AppInstance,
     tag: &str,
@@ -322,7 +328,7 @@ fn spawn_and_track(
     log_buffers: &Mutex<HashMap<String, Arc<Mutex<LogSink>>>>,
     job_object: &crate::job_object::JobObject,
     error_log_dir: &std::path::Path,
-) -> bool {
+) -> Option<String> {
     let mut cmd = build_command(instance);
     let app_id = instance.config.id.clone();
     match cmd.spawn() {
@@ -380,12 +386,14 @@ fn spawn_and_track(
             }
 
             children.lock().unwrap().insert(app_id, child);
-            true
+            None
         }
         Err(e) => {
             let msg = format!("{}启动失败: {}", tag, e);
             push_to_buffer(log_buffers, &app_id, "error", &msg);
-            false
+            // 落到实例上：卡片横幅（!running && exit_reason）直接展示失败原因
+            instance.exit_reason = Some(format!("启动失败: {}", e));
+            Some(e.to_string())
         }
     }
 }
@@ -393,16 +401,22 @@ fn spawn_and_track(
 /// 在持有 apps 锁时调用会导致 resolve_real_process 最长阻塞 1.5 秒，
 /// 阻塞所有其他命令（含 UI 轮询）。此函数将实例移出 map 后在锁外执行 spawn，
 /// 完成后写回，避免长阻塞。
-pub(crate) fn spawn_and_track_unlocked(state: &State<'_, AppState>, id: &str, tag: &str) -> bool {
+///
+/// 返回值与 [`spawn_and_track`] 一致：`None` 成功，`Some(错误原因)` 失败。
+pub(crate) fn spawn_and_track_unlocked(
+    state: &State<'_, AppState>,
+    id: &str,
+    tag: &str,
+) -> Option<String> {
     let mut instance = {
         let mut apps = state.apps.lock().unwrap();
         match apps.remove(id) {
             Some(inst) => inst,
-            None => return false,
+            None => return Some("应用不存在".to_string()),
         }
     };
     let error_log_dir = state.data_dir();
-    let ok = spawn_and_track(
+    let err = spawn_and_track(
         &mut instance,
         tag,
         &state.children,
@@ -411,7 +425,57 @@ pub(crate) fn spawn_and_track_unlocked(state: &State<'_, AppState>, id: &str, ta
         &error_log_dir,
     );
     state.apps.lock().unwrap().insert(id.to_string(), instance);
-    ok
+    err
+}
+
+/// 启动静态服务器并回写实例状态（running / ready / server_port / started_at）。
+///
+/// 是单个启动、重启、批量启动与随管理器启动四条路径的共用实现。
+/// 成功日志文案 `success_tpl` 中的 `{port}` 会被实际端口替换；失败日志为 `{fail_prefix}: {错误}`。
+/// 返回实际监听端口。
+async fn launch_static_server(
+    state: &State<'_, AppState>,
+    id: &str,
+    sc: &StaticServerConfig,
+    success_tpl: &str,
+    fail_prefix: &str,
+) -> Result<u16, String> {
+    match static_server::start_static_server(sc, state.data_dir()).await {
+        Ok(abort_handle) => {
+            state
+                .running_servers
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), abort_handle);
+            let mut apps = state.apps.lock().unwrap();
+            if let Some(inst) = apps.get_mut(id) {
+                inst.running = true;
+                inst.ready = true;
+                inst.server_port = Some(sc.port);
+                inst.started_at = Some(now_ts());
+                push_to_buffer(
+                    &state.log_buffers,
+                    id,
+                    "info",
+                    &success_tpl.replace("{port}", &sc.port.to_string()),
+                );
+            }
+            Ok(sc.port)
+        }
+        Err(e) => {
+            // 实例可能已被并发删除；存在才写日志
+            let mut apps = state.apps.lock().unwrap();
+            if apps.get_mut(id).is_some() {
+                push_to_buffer(
+                    &state.log_buffers,
+                    id,
+                    "error",
+                    &format!("{}: {}", fail_prefix, e),
+                );
+            }
+            Err(e.to_string())
+        }
+    }
 }
 
 pub fn kill_tree(pid: u32) -> bool {
@@ -574,6 +638,93 @@ mod identity_tests {
         assert!(
             !pid_identity_matches(pid, None),
             "缺少创建时间时不应通过校验"
+        );
+    }
+}
+
+#[cfg(test)]
+mod spawn_tests {
+    use super::*;
+
+    /// spawn 失败（工作目录不存在）时必须返回错误原因并落到 exit_reason：
+    /// 启动弹窗的失败提示与卡片横幅都依赖这条链路，此前原因只进日志、界面看不到
+    #[test]
+    fn spawn_failure_sets_exit_reason() {
+        let mut work_dir = std::env::temp_dir();
+        work_dir.push(format!("app-m-no-such-dir-{}", std::process::id()));
+
+        let config = AppConfig {
+            id: "spawn-fail-test".to_string(),
+            name: "spawn 失败测试".to_string(),
+            app_type: AppType::Command,
+            command: "echo hi".to_string(),
+            work_dir: Some(work_dir.to_string_lossy().to_string()),
+            description: None,
+            color: None,
+            auto_start: false,
+            group: None,
+            env_vars: None,
+            sort_order: 0,
+            delay_seconds: 0,
+            static_server: None,
+            url: None,
+            watch_restart: false,
+            watch_dirs: None,
+            exit_restart: false,
+            ready_check: ReadyCheckKind::None,
+            ready_check_value: None,
+            ready_timeout_secs: 30,
+            health_check: ReadyCheckKind::None,
+            health_check_value: None,
+            health_interval_secs: 30,
+            health_failure_threshold: 3,
+            max_health_restarts: 10,
+        };
+        let mut instance = AppInstance {
+            config: config.clone(),
+            pid: None,
+            start_time: None,
+            wrapper_pid: None,
+            wrapper_start_time: None,
+            ready: false,
+            running: false,
+            process_info: None,
+            started_at: None,
+            server_port: None,
+            exit_reason: None,
+            manual_stop: false,
+            stopping: false,
+            stop_requested_at: None,
+        };
+
+        let sink = Arc::new(Mutex::new(LogSink::new(Vec::new(), None)));
+        let mut buffers = HashMap::new();
+        buffers.insert(config.id.clone(), sink);
+        let children = Mutex::new(HashMap::new());
+        let job_object = crate::job_object::JobObject::new().expect("创建 Job Object 失败");
+
+        let err = spawn_and_track(
+            &mut instance,
+            "测试",
+            &children,
+            &Mutex::new(buffers),
+            &job_object,
+            std::path::Path::new(""),
+        )
+        .expect("工作目录不存在时 spawn 必须失败");
+
+        assert!(!err.is_empty(), "失败原因不能是空串");
+        assert!(!instance.running);
+        let reason = instance
+            .exit_reason
+            .expect("失败原因必须落到 exit_reason 供卡片横幅展示");
+        assert!(
+            reason.starts_with("启动失败"),
+            "横幅文案应以「启动失败」开头: {reason}"
+        );
+        assert!(
+            reason.contains(&err),
+            "exit_reason 应包含底层错误串: {reason} / {err}"
         );
     }
 }
@@ -797,7 +948,8 @@ pub(crate) fn start_file_watcher(state: &State<'_, AppState>, app: &AppHandle, i
 
                         match app_type {
                             AppType::Command => {
-                                if spawn_and_track_unlocked(&state, &watch_id, "自动重启") {
+                                if spawn_and_track_unlocked(&state, &watch_id, "自动重启").is_none()
+                                {
                                     push_to_buffer(
                                         &state.log_buffers,
                                         &watch_id,
@@ -1098,15 +1250,19 @@ pub async fn start_app(
             tokio::time::sleep(Duration::from_secs(delay as u64)).await;
         }
         // 锁外启动：避免 resolve_real_process 在锁内长阻塞
-        if spawn_and_track_unlocked(&state, &id, "") {
-            let pid = state.apps.lock().unwrap().get(&id).and_then(|i| i.pid);
-            if let Some(pid) = pid {
-                save_apps_to_disk(&state);
-                start_file_watcher(&state, &app, &id);
-                return Ok(CommandResult::success(pid.to_string()));
+        match spawn_and_track_unlocked(&state, &id, "") {
+            None => {
+                let pid = state.apps.lock().unwrap().get(&id).and_then(|i| i.pid);
+                if let Some(pid) = pid {
+                    save_apps_to_disk(&state);
+                    start_file_watcher(&state, &app, &id);
+                    return Ok(CommandResult::success(pid.to_string()));
+                }
+                return Ok(CommandResult::error("启动失败: 未能获取进程 PID"));
             }
+            // 失败原因透传给前端弹窗，exit_reason 已落实例供卡片横幅展示
+            Some(err) => return Ok(CommandResult::error(format!("启动失败: {}", err))),
         }
-        return Ok(CommandResult::error("启动失败"));
     }
 
     let sc = {
@@ -1116,46 +1272,22 @@ pub async fn start_app(
         };
         sc
     };
-    let port = sc.port;
 
-    match static_server::start_static_server(&sc, state.data_dir()).await {
-        Ok(abort_handle) => {
-            state
-                .running_servers
-                .lock()
-                .unwrap()
-                .insert(id.clone(), abort_handle);
-            {
-                let mut apps = state.apps.lock().unwrap();
-                if let Some(inst) = apps.get_mut(&id) {
-                    inst.running = true;
-                    inst.ready = true;
-                    inst.server_port = Some(port);
-                    inst.started_at = Some(now_ts());
-                    push_to_buffer(
-                        &state.log_buffers,
-                        &id,
-                        "info",
-                        &format!("静态服务器启动，端口: {}", port),
-                    );
-                }
-            }
+    match launch_static_server(
+        &state,
+        &id,
+        &sc,
+        "静态服务器启动，端口: {port}",
+        "静态服务器启动失败",
+    )
+    .await
+    {
+        Ok(port) => {
             save_apps_to_disk(&state);
             start_file_watcher(&state, &app, &id);
             Ok(CommandResult::success(format!("http://localhost:{}", port)))
         }
-        Err(e) => {
-            let mut apps = state.apps.lock().unwrap();
-            if apps.get_mut(&id).is_some() {
-                push_to_buffer(
-                    &state.log_buffers,
-                    &id,
-                    "error",
-                    &format!("静态服务器启动失败: {}", e),
-                );
-            }
-            Ok(CommandResult::error(format!("启动失败: {}", e)))
-        }
+        Err(e) => Ok(CommandResult::error(format!("启动失败: {}", e))),
     }
 }
 
@@ -1395,58 +1527,41 @@ pub async fn restart_app(
     }
 
     match app_type {
-        AppType::Command => {
-            if spawn_and_track_unlocked(&state, &id, "重启") {
+        AppType::Command => match spawn_and_track_unlocked(&state, &id, "重启") {
+            None => {
                 let pid = state.apps.lock().unwrap().get(&id).and_then(|i| i.pid);
                 if let Some(pid) = pid {
                     save_apps_to_disk(&state);
                     start_file_watcher(&state, &app, &id);
                     Ok(CommandResult::success(pid.to_string()))
                 } else {
-                    Ok(CommandResult::error("重启失败"))
+                    Ok(CommandResult::error("重启失败: 未能获取进程 PID"))
                 }
-            } else {
-                Ok(CommandResult::error("重启失败"))
             }
-        }
+            Some(err) => Ok(CommandResult::error(format!("重启失败: {}", err))),
+        },
         AppType::StaticServer => {
-            let sc_clone;
-            let port;
-            {
+            let sc_clone = {
                 let apps = state.apps.lock().unwrap();
-                if let Some(instance) = apps.get(&id) {
-                    if let Some(ref sc) = instance.config.static_server {
-                        sc_clone = sc.clone();
-                        port = sc.port;
-                    } else {
-                        return Ok(CommandResult::error("缺少静态服务器配置"));
-                    }
-                } else {
-                    return Ok(CommandResult::error("应用不存在"));
+                match apps.get(&id) {
+                    Some(instance) => match &instance.config.static_server {
+                        Some(sc) => sc.clone(),
+                        None => return Ok(CommandResult::error("缺少静态服务器配置")),
+                    },
+                    None => return Ok(CommandResult::error("应用不存在")),
                 }
-            }
+            };
 
-            match static_server::start_static_server(&sc_clone, state.data_dir()).await {
-                Ok(abort_handle) => {
-                    state
-                        .running_servers
-                        .lock()
-                        .unwrap()
-                        .insert(id.clone(), abort_handle);
-                    let mut apps = state.apps.lock().unwrap();
-                    if let Some(inst) = apps.get_mut(&id) {
-                        inst.running = true;
-                        inst.ready = true;
-                        inst.server_port = Some(port);
-                        inst.started_at = Some(now_ts());
-                        push_to_buffer(
-                            &state.log_buffers,
-                            &id,
-                            "info",
-                            &format!("静态服务器重启成功，端口: {}", port),
-                        );
-                    }
-                    drop(apps);
+            match launch_static_server(
+                &state,
+                &id,
+                &sc_clone,
+                "静态服务器重启成功，端口: {port}",
+                "静态服务器重启失败",
+            )
+            .await
+            {
+                Ok(port) => {
                     save_apps_to_disk(&state);
                     start_file_watcher(&state, &app, &id);
                     Ok(CommandResult::success(format!("http://localhost:{}", port)))
@@ -1460,7 +1575,7 @@ pub async fn restart_app(
 #[tauri::command]
 pub async fn start_all_apps(
     state: State<'_, AppState>,
-) -> Result<CommandResult<Vec<String>>, String> {
+) -> Result<CommandResult<BatchStartResult>, String> {
     // 先在锁内收集启动计划，锁在块结束时释放。
     // 计划里带上就绪探测配置：配置了探测的应用会等它真正就绪再启动下一个，
     // 替代"拍一个 delay_seconds 盲等"的做法
@@ -1494,7 +1609,8 @@ pub async fn start_all_apps(
             .collect()
     };
 
-    let mut started = Vec::new();
+    let mut started: Vec<String> = Vec::new();
+    let mut failed: Vec<StartFailure> = Vec::new();
     for StartPlan {
         id,
         app_type,
@@ -1509,18 +1625,19 @@ pub async fn start_all_apps(
             tokio::time::sleep(std::time::Duration::from_secs(delay as u64)).await;
         }
 
+        // 应用可能在排队期间被删除；取不到名称的直接跳过
+        let name = state
+            .apps
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|i| i.config.name.clone());
+        let Some(name) = name else { continue };
+
         match app_type {
-            AppType::Command => {
-                if spawn_and_track_unlocked(&state, &id, "批量") {
-                    let name = state
-                        .apps
-                        .lock()
-                        .unwrap()
-                        .get(&id)
-                        .map(|i| i.config.name.clone());
-                    if let Some(name) = name {
-                        started.push(name);
-                    }
+            AppType::Command => match spawn_and_track_unlocked(&state, &id, "批量") {
+                None => {
+                    started.push(name);
                     // 等这个应用就绪后再启动下一个；超时也继续，避免卡死整批启动
                     if ready_kind != ReadyCheckKind::None {
                         if let Some(value) = ready_value {
@@ -1528,51 +1645,32 @@ pub async fn start_all_apps(
                         }
                     }
                 }
-            }
+                Some(err) => failed.push(StartFailure { name, reason: err }),
+            },
             AppType::StaticServer => {
-                if let Some(sc) = sc {
-                    let port = sc.port;
-                    match static_server::start_static_server(&sc, state.data_dir()).await {
-                        Ok(abort_handle) => {
-                            state
-                                .running_servers
-                                .lock()
-                                .unwrap()
-                                .insert(id.clone(), abort_handle);
-                            let mut apps = state.apps.lock().unwrap();
-                            if let Some(inst) = apps.get_mut(&id) {
-                                inst.running = true;
-                                inst.ready = true;
-                                inst.server_port = Some(port);
-                                inst.started_at = Some(now_ts());
-                                push_to_buffer(
-                                    &state.log_buffers,
-                                    &id,
-                                    "info",
-                                    &format!("批量启动静态服务器，端口: {}", port),
-                                );
-                                started.push(inst.config.name.clone());
-                            }
-                        }
-                        Err(e) => {
-                            let mut apps = state.apps.lock().unwrap();
-                            if apps.get_mut(&id).is_some() {
-                                push_to_buffer(
-                                    &state.log_buffers,
-                                    &id,
-                                    "error",
-                                    &format!("批量启动静态服务器失败: {}", e),
-                                );
-                            }
-                        }
+                let result = match sc {
+                    Some(sc) => {
+                        launch_static_server(
+                            &state,
+                            &id,
+                            &sc,
+                            "批量启动静态服务器，端口: {port}",
+                            "批量启动静态服务器失败",
+                        )
+                        .await
                     }
+                    None => Err("缺少静态服务器配置".to_string()),
+                };
+                match result {
+                    Ok(_) => started.push(name),
+                    Err(e) => failed.push(StartFailure { name, reason: e }),
                 }
             }
         }
     }
 
     save_apps_to_disk(&state);
-    Ok(CommandResult::success(started))
+    Ok(CommandResult::success(BatchStartResult { started, failed }))
 }
 
 #[tauri::command]
@@ -1602,6 +1700,140 @@ pub fn get_metrics(
     let metrics = state.metrics.lock().unwrap();
     let data = metrics.get(&id).cloned().unwrap_or_default();
     Ok(CommandResult::success(data))
+}
+
+/// 查询单个应用的实时运行信息：进程树明细、监听端口与 TCP 连接统计。
+///
+/// 由前端「运行信息」弹窗按需轮询，不并入 refresh_all 快照，
+/// 避免 UI 未打开时监控循环也每轮执行一次 netstat。
+#[tauri::command(async)]
+pub fn get_app_runtime_info(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<CommandResult<AppRuntimeInfo>, String> {
+    // 先取快照立即释放 apps 锁：后面刷新进程表、执行 netstat 都是慢操作
+    let (app_type, running, root_pid, server_port, server_cfg) = {
+        let apps = state.apps.lock().unwrap();
+        let Some(inst) = apps.get(&id) else {
+            return Ok(CommandResult::error("应用不存在"));
+        };
+        (
+            inst.config.app_type.clone(),
+            inst.running,
+            inst.wrapper_pid.or(inst.pid),
+            inst.server_port
+                .or(inst.config.static_server.as_ref().map(|sc| sc.port)),
+            inst.config.static_server.clone(),
+        )
+    };
+
+    if !running {
+        return Ok(CommandResult::error("应用未运行"));
+    }
+
+    // 静态服务器监听在 App-M 自己的进程内，没有子进程树可查；
+    // 端口取启动时记录的 server_port（绑定失败会在启动阶段报错，即真实监听端口）
+    if matches!(app_type, AppType::StaticServer) {
+        let Some(sc) = server_cfg else {
+            return Ok(CommandResult::error("应用未配置静态服务器"));
+        };
+        let bind_addr = if sc.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
+        let port = server_port.unwrap_or(sc.port);
+        let ports = vec![PortMapping {
+            protocol: "TCP".to_string(),
+            local_addr: format!("{}:{}", bind_addr, port),
+            port,
+            pid: std::process::id(),
+            process_name: "app-m 静态服务器".to_string(),
+            state: "LISTENING".to_string(),
+        }];
+        return Ok(CommandResult::success(AppRuntimeInfo {
+            processes: vec![],
+            ports,
+            connections: vec![],
+        }));
+    }
+
+    let Some(root) = root_pid else {
+        return Ok(CommandResult::error("应用未运行"));
+    };
+
+    // 1) 进程树快照：刷新进程表 + 整棵树收集，需要持 system 锁
+    let mut processes: Vec<AppProcessEntry> = {
+        let mut sys = state.system.lock().unwrap();
+        sys.refresh_processes(ProcessesToUpdate::All, true);
+        collect_tree(&sys, Pid::from_u32(root))
+            .iter()
+            .filter_map(|pid| {
+                sys.process(*pid).map(|p| AppProcessEntry {
+                    pid: pid.as_u32(),
+                    name: p.name().to_string_lossy().to_string(),
+                    cpu_usage: p.cpu_usage(),
+                    memory_mb: p.memory() as f64 / 1024.0 / 1024.0,
+                })
+            })
+            .collect()
+    };
+    // 树根已消失（应用刚停止 / PID 被回收），按未运行处理更直观
+    if processes.is_empty() {
+        return Ok(CommandResult::error("应用未运行"));
+    }
+    processes.sort_by_key(|p| p.pid);
+
+    // 2) netstat 约 100ms，必须在 system 锁外执行
+    let rows = match tools::netstat_rows() {
+        Ok(r) => r,
+        Err(e) => return Ok(CommandResult::error(e)),
+    };
+
+    // 3) 用树内 PID 集合筛出监听端口与连接统计。树快照与 netstat 快照存在
+    //    毫秒级时差属正常，由前端轮询自愈
+    let tree_pids: HashSet<u32> = processes.iter().map(|p| p.pid).collect();
+    let name_of = |pid: u32| {
+        processes
+            .iter()
+            .find(|p| p.pid == pid)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "未知".to_string())
+    };
+
+    let mut ports: Vec<PortMapping> = Vec::new();
+    let mut conn_counter: HashMap<String, u32> = HashMap::new();
+    for row in rows {
+        if !tree_pids.contains(&row.pid) {
+            continue;
+        }
+        let is_tcp = row.protocol.starts_with("TCP");
+        // 监听端口：TCP 取 LISTENING 行；UDP 无连接语义、天然处于监听态，全量保留
+        if !is_tcp || row.state == "LISTENING" {
+            ports.push(PortMapping {
+                protocol: row.protocol,
+                local_addr: row.local_addr,
+                port: row.port,
+                pid: row.pid,
+                process_name: name_of(row.pid),
+                state: if is_tcp {
+                    row.state
+                } else {
+                    "LISTENING".to_string()
+                },
+            });
+        } else {
+            *conn_counter.entry(row.state).or_insert(0) += 1;
+        }
+    }
+
+    let mut connections: Vec<ConnectionStat> = conn_counter
+        .into_iter()
+        .map(|(state, count)| ConnectionStat { state, count })
+        .collect();
+    connections.sort_by(|a, b| b.count.cmp(&a.count).then(a.state.cmp(&b.state)));
+
+    Ok(CommandResult::success(AppRuntimeInfo {
+        processes,
+        ports,
+        connections,
+    }))
 }
 
 #[tauri::command]
@@ -2041,9 +2273,11 @@ pub fn get_groups(state: State<'_, AppState>) -> Result<CommandResult<Vec<String
 #[tauri::command]
 pub async fn start_auto_start_apps(
     state: State<'_, AppState>,
-) -> Result<CommandResult<Vec<String>>, String> {
-    // 先在锁内收集启动计划，锁在块结束时释放
-    let plan: Vec<(String, u32, ReadyCheckKind, Option<String>, u32)> = {
+) -> Result<CommandResult<BatchStartResult>, String> {
+    // 先在锁内收集启动计划，锁在块结束时释放。
+    // 计划必须携带 app_type / static_server 配置：表单对静态服务器也开放
+    // 「随管理器启动」，此前只按命令进程启动会让空命令进程随即退出
+    let plan: Vec<StartPlan> = {
         let apps = state.apps.lock().unwrap();
         let mut sorted_ids: Vec<String> = apps
             .iter()
@@ -2060,44 +2294,78 @@ pub async fn start_auto_start_apps(
         sorted_ids
             .into_iter()
             .filter_map(|id| {
-                apps.get(&id).map(|i| {
-                    (
-                        id,
-                        i.config.delay_seconds,
-                        i.config.ready_check.clone(),
-                        i.config.ready_check_value.clone(),
-                        i.config.ready_timeout_secs,
-                    )
+                apps.get(&id).map(|i| StartPlan {
+                    id,
+                    app_type: i.config.app_type.clone(),
+                    delay_seconds: i.config.delay_seconds,
+                    static_server: i.config.static_server.clone(),
+                    ready_check: i.config.ready_check.clone(),
+                    ready_check_value: i.config.ready_check_value.clone(),
+                    ready_timeout_secs: i.config.ready_timeout_secs,
                 })
             })
             .collect()
     };
 
-    let mut started = Vec::new();
-    for (id, delay, ready_kind, ready_value, ready_timeout) in plan {
+    let mut started: Vec<String> = Vec::new();
+    let mut failed: Vec<StartFailure> = Vec::new();
+    for StartPlan {
+        id,
+        app_type,
+        delay_seconds: delay,
+        static_server: sc,
+        ready_check: ready_kind,
+        ready_check_value: ready_value,
+        ready_timeout_secs: ready_timeout,
+    } in plan
+    {
         if delay > 0 {
             tokio::time::sleep(std::time::Duration::from_secs(delay as u64)).await;
         }
 
-        if spawn_and_track_unlocked(&state, &id, "自动") {
-            let name = state
-                .apps
-                .lock()
-                .unwrap()
-                .get(&id)
-                .map(|i| i.config.name.clone());
-            if let Some(name) = name {
-                started.push(name);
-            }
-            // 与批量启动一致：配置了就绪探测时等它就绪再启动下一个
-            if ready_kind != ReadyCheckKind::None {
-                if let Some(value) = ready_value {
-                    wait_ready(&state, &id, &ready_kind, &value, ready_timeout).await;
+        let name = state
+            .apps
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|i| i.config.name.clone());
+        let Some(name) = name else { continue };
+
+        match app_type {
+            AppType::Command => match spawn_and_track_unlocked(&state, &id, "自动") {
+                None => {
+                    started.push(name);
+                    // 与批量启动一致：配置了就绪探测时等它就绪再启动下一个
+                    if ready_kind != ReadyCheckKind::None {
+                        if let Some(value) = ready_value {
+                            wait_ready(&state, &id, &ready_kind, &value, ready_timeout).await;
+                        }
+                    }
+                }
+                Some(err) => failed.push(StartFailure { name, reason: err }),
+            },
+            AppType::StaticServer => {
+                let result = match sc {
+                    Some(sc) => {
+                        launch_static_server(
+                            &state,
+                            &id,
+                            &sc,
+                            "自动启动静态服务器，端口: {port}",
+                            "自动启动静态服务器失败",
+                        )
+                        .await
+                    }
+                    None => Err("缺少静态服务器配置".to_string()),
+                };
+                match result {
+                    Ok(_) => started.push(name),
+                    Err(e) => failed.push(StartFailure { name, reason: e }),
                 }
             }
         }
     }
 
     save_apps_to_disk(&state);
-    Ok(CommandResult::success(started))
+    Ok(CommandResult::success(BatchStartResult { started, failed }))
 }

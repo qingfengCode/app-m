@@ -255,88 +255,187 @@ pub struct PortMapping {
     pub state: String,
 }
 
+/// `netstat -ano` 输出中的一行连接记录，TCP / UDP 统一结构（UDP 无状态列，state 为空串）
+#[derive(Debug, Clone)]
+pub(crate) struct NetstatRow {
+    pub protocol: String,
+    pub local_addr: String,
+    pub port: u16,
+    pub pid: u32,
+    pub state: String,
+}
+
+/// 执行 `netstat -ano` 并解析出全部 TCP / UDP 连接行。
+///
+/// 注意：此函数会同步执行外部命令（约上百毫秒），调用方不要持有 AppState.system 锁。
+pub(crate) fn netstat_rows() -> Result<Vec<NetstatRow>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        // 不能加 -p TCP：它只显示 IPv4 的 TCP，IPv6 监听（TCPv6，如 [::]:port）会被整行过滤掉，
+        // 导致"明明有监听却查不到端口"，因此取全量 -ano 输出后交给 parse_netstat_stdout 按协议前缀区分
+        let output = Command::new("netstat")
+            .args(["-ano"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("执行 netstat 失败: {}", e))?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(parse_netstat_stdout(&stdout))
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("此功能仅支持 Windows".to_string())
+    }
+}
+
+/// 解析 `netstat -ano` 的输出。
+///
+/// TCP 行有 5 列（协议 本地地址 远程地址 状态 PID），UDP 行只有 4 列（无状态，PID 在第 4 列）；
+/// 本地地址用 `rfind(':')` 切端口以兼容 IPv6 的 `[::]:port` 写法。
+fn parse_netstat_stdout(stdout: &str) -> Vec<NetstatRow> {
+    let mut rows: Vec<NetstatRow> = Vec::new();
+
+    for line in stdout.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 4 {
+            continue;
+        }
+
+        let proto = parts[0];
+        let is_tcp = proto.starts_with("TCP");
+        let is_udp = proto.starts_with("UDP");
+        if !is_tcp && !is_udp {
+            continue;
+        }
+        if is_tcp && parts.len() < 5 {
+            continue;
+        }
+
+        let local_addr = parts[1];
+        let Some(colon) = local_addr.rfind(':') else {
+            continue;
+        };
+        let Ok(port) = local_addr[colon + 1..].parse::<u16>() else {
+            continue;
+        };
+        // TCP 的 PID 在最后一列（状态之后），UDP 的 PID 在第 4 列
+        let pid_col = if is_tcp { parts.len() - 1 } else { 3 };
+        let Ok(pid) = parts[pid_col].parse::<u32>() else {
+            continue;
+        };
+        let state = if is_tcp {
+            parts[3].to_string()
+        } else {
+            String::new()
+        };
+
+        rows.push(NetstatRow {
+            protocol: proto.to_string(),
+            local_addr: local_addr.to_string(),
+            port,
+            pid,
+            state,
+        });
+    }
+
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 覆盖 IPv4 / IPv6 TCP 监听、非 LISTENING 状态、UDP（无状态列）与应跳过的行
+    #[test]
+    fn parse_netstat_stdout_handles_tcp_udp_and_ipv6() {
+        let stdout = "\
+  协议  本地地址          远程地址        状态           PID\n\
+  TCP    127.0.0.1:5173         0.0.0.0:0              LISTENING       1234\n\
+  TCP    [::]:5173             [::]:0                 LISTENING       1234\n\
+  TCP    192.168.1.5:5173      203.0.113.7:443        ESTABLISHED     1234\n\
+  TCP    192.168.1.5:5174      203.0.113.7:443        CLOSE_WAIT      0\n\
+  UDP    0.0.0.0:5353          *:*                                    5678\n\
+  UDP    [::]:5353             *:*                                    5678\n\
+\n";
+
+        let rows = parse_netstat_stdout(stdout);
+        assert_eq!(rows.len(), 6);
+
+        assert_eq!(rows[0].protocol, "TCP");
+        assert_eq!(rows[0].local_addr, "127.0.0.1:5173");
+        assert_eq!(rows[0].port, 5173);
+        assert_eq!(rows[0].pid, 1234);
+        assert_eq!(rows[0].state, "LISTENING");
+
+        // IPv6 监听行：端口不能被 `:5173` 之外的冒号干扰
+        assert_eq!(rows[1].local_addr, "[::]:5173");
+        assert_eq!(rows[1].port, 5173);
+        assert_eq!(rows[1].state, "LISTENING");
+
+        // 非 LISTENING 的 TCP 行也要保留（连接统计需要）
+        assert_eq!(rows[2].state, "ESTABLISHED");
+        assert_eq!(rows[3].state, "CLOSE_WAIT");
+
+        // UDP 行 4 列布局：PID 在第 4 列、state 为空
+        assert_eq!(rows[4].protocol, "UDP");
+        assert_eq!(rows[4].port, 5353);
+        assert_eq!(rows[4].pid, 5678);
+        assert_eq!(rows[4].state, "");
+        assert_eq!(rows[5].local_addr, "[::]:5353");
+    }
+
+    /// 表头、空行与畸形行都不应产生记录
+    #[test]
+    fn parse_netstat_stdout_skips_invalid_lines() {
+        let stdout = "\
+Active Connections\n\
+\n\
+  TCP    0.0.0.0:0    0.0.0.0:0\n\
+  TCP    no-port-here    0.0.0.0:0    LISTENING    1\n\
+  ICMP    1.2.3.4    5.6.7.8    9\n";
+        assert!(parse_netstat_stdout(stdout).is_empty());
+    }
+}
+
 #[tauri::command(async)]
 pub fn tool_find_port(
     state: State<'_, AppState>,
     port: u16,
 ) -> Result<CommandResult<Vec<PortMapping>>, String> {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        // 不能用 -p TCP：它只显示 IPv4 的 TCP，IPv6 监听（TCPv6，如 [::]:port）会被整行过滤掉，
-        // 导致"明明有监听却查不到端口"。改为全量 -ano 输出后按协议列过滤 TCP/TCPv6。
-        let output = Command::new("netstat")
-            .args(["-ano"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+    let rows = match netstat_rows() {
+        Ok(r) => r,
+        // 非 Windows 或 netstat 执行失败属于业务层面的不可用，沿用中文提示下发前端
+        Err(e) => return Ok(CommandResult::error(e)),
+    };
 
-        let output = match output {
-            Ok(o) => o,
-            Err(e) => return Ok(CommandResult::error(format!("执行 netstat 失败: {}", e))),
-        };
+    let mut sys = state.system.lock().unwrap();
+    sys.refresh_processes(ProcessesToUpdate::All, true);
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut results: Vec<PortMapping> = Vec::new();
-
-        let mut sys = state.system.lock().unwrap();
-        sys.refresh_processes(ProcessesToUpdate::All, true);
-
-        for line in stdout.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() < 5 {
-                continue;
-            }
-
-            let proto = parts[0];
-            if !proto.starts_with("TCP") {
-                continue;
-            }
-
-            let local_addr = parts[1];
-            if let Some(addr_port) = local_addr.rfind(':') {
-                let p: u16 = match local_addr[addr_port + 1..].parse() {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                };
-                if p != port {
-                    continue;
-                }
-
-                let pid: u32 = match parts[parts.len() - 1].parse() {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                };
-
-                let conn_state = if parts.len() >= 5 {
-                    parts[3].to_string()
-                } else {
-                    String::new()
-                };
-
-                let process_name = sys
-                    .process(Pid::from_u32(pid))
-                    .map(|p| p.name().to_string_lossy().to_string())
-                    .unwrap_or_else(|| "未知".to_string());
-
-                results.push(PortMapping {
-                    protocol: proto.to_string(),
-                    local_addr: local_addr.to_string(),
-                    port: p,
-                    pid,
-                    process_name,
-                    state: conn_state,
-                });
-            }
+    let mut results: Vec<PortMapping> = Vec::new();
+    for row in rows {
+        // 端口占用查询沿用只看 TCP 的口径，UDP 无"监听/占用"语义不参与判断
+        if !row.protocol.starts_with("TCP") || row.port != port {
+            continue;
         }
 
-        Ok(CommandResult::success(results))
+        let process_name = sys
+            .process(Pid::from_u32(row.pid))
+            .map(|p| p.name().to_string_lossy().to_string())
+            .unwrap_or_else(|| "未知".to_string());
+
+        results.push(PortMapping {
+            protocol: row.protocol,
+            local_addr: row.local_addr,
+            port: row.port,
+            pid: row.pid,
+            process_name,
+            state: row.state,
+        });
     }
 
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (state, port);
-        Ok(CommandResult::error("此功能仅支持 Windows"))
-    }
+    Ok(CommandResult::success(results))
 }
 
 #[tauri::command(async)]

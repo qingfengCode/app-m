@@ -13,6 +13,7 @@ declare module 'vue' {
   export interface GlobalComponents {
     AppCard: typeof import('./../components/AppCard.vue')['default']
     AppFormDialog: typeof import('./../components/AppFormDialog.vue')['default']
+    AppInfoDialog: typeof import('./../components/AppInfoDialog.vue')['default']
     AppListItem: typeof import('./../components/AppListItem.vue')['default']
     AppLogDialog: typeof import('./../components/AppLogDialog.vue')['default']
     ElButton: typeof import('element-plus/es')['ElButton']

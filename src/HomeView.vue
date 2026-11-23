@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { ElMessage, ElMessageBox, ElNotification } from 'element-plus'
 import { Refresh, Plus, VideoPlay, SwitchButton, Search, Download, Upload, Sunny, Moon, Monitor, Grid, List, SetUp, Cpu, Odometer, Box, Operation } from '@element-plus/icons-vue'
 import AppCard from './components/AppCard.vue'
 import AppListItem from './components/AppListItem.vue'
 import AppFormDialog from './components/AppFormDialog.vue'
 import ToolKit from './components/ToolKit.vue'
-import type { AppInstance, AppType, CommandResult, HealthInfo, SystemInfo } from './types/app'
+import type { AppInstance, AppType, BatchStartResult, CommandResult, HealthInfo, SystemInfo } from './types/app'
 
 const appVersion = __APP_VERSION__
 
@@ -35,6 +36,23 @@ const searchRef = ref<{ focus: () => void } | null>(null)
 let refreshTimer: ReturnType<typeof setTimeout> | null = null
 let disposed = false
 
+// ---- 自定义窗口控制（去掉系统标题栏后由页面 header 接管）----
+const appWindow = getCurrentWindow()
+const isMaximized = ref(false)
+let unlistenResize: (() => void) | null = null
+
+function minimizeWindow() {
+  appWindow.minimize().catch(console.error)
+}
+
+function toggleMaximize() {
+  appWindow.toggleMaximize().catch(console.error)
+}
+
+function closeWindow() {
+  appWindow.close().catch(console.error)
+}
+
 function toggleView() {
   viewMode.value = viewMode.value === 'list' ? 'grid' : 'list'
   localStorage.setItem('app-manager-view', viewMode.value)
@@ -49,7 +67,11 @@ const filteredApps = computed(() => {
         a.config.name.toLowerCase().includes(keyword) ||
         a.config.command.toLowerCase().includes(keyword) ||
         (a.config.group && a.config.group.toLowerCase().includes(keyword)) ||
-        (a.config.description && a.config.description.toLowerCase().includes(keyword))
+        (a.config.description && a.config.description.toLowerCase().includes(keyword)) ||
+        // 静态服务器 command 恒为空，补齐端口与根目录的匹配
+        (a.config.static_server &&
+          (String(a.config.static_server.port).includes(keyword) ||
+            a.config.static_server.root_dir.toLowerCase().includes(keyword)))
     )
   }
   if (statusFilter.value === 'running') {
@@ -384,13 +406,26 @@ async function handleDelete(app: AppInstance) {
   }
 }
 
+/** 批量启动结果提示：有失败时逐个列出名称与原因，不再只报成功数 */
+function notifyBatchStartResult(result: BatchStartResult, action: string) {
+  if (result.failed.length === 0) {
+    ElMessage.success(`已${action} ${result.started.length} 个应用`)
+    return
+  }
+  ElNotification.warning({
+    title: `${action} ${result.started.length} 个，失败 ${result.failed.length} 个`,
+    message: result.failed.map(f => `${f.name}：${f.reason}`).join('；'),
+    duration: 8000
+  })
+}
+
 async function handleStartAll() {
   if (batchLoading.value) return
   batchLoading.value = 'start'
   try {
-    const res = await invoke<CommandResult<string[]>>('start_all_apps')
+    const res = await invoke<CommandResult<BatchStartResult>>('start_all_apps')
     if (res.code === 0 && res.data) {
-      ElMessage.success(`已启动 ${res.data.length} 个应用`)
+      notifyBatchStartResult(res.data, '启动')
       await refreshApps()
     } else {
       ElMessage.error(res.msg || '批量启动失败')
@@ -431,9 +466,9 @@ async function handleStopAll() {
 
 async function handleAutoStartApps() {
   try {
-    const res = await invoke<CommandResult<string[]>>('start_auto_start_apps')
-    if (res.code === 0 && res.data && res.data.length > 0) {
-      ElMessage.info(`已自动启动 ${res.data.length} 个应用: ${res.data.join(', ')}`)
+    const res = await invoke<CommandResult<BatchStartResult>>('start_auto_start_apps')
+    if (res.code === 0 && res.data && (res.data.started.length > 0 || res.data.failed.length > 0)) {
+      notifyBatchStartResult(res.data, '自动启动')
       await refreshApps()
     }
   } catch (e) {
@@ -456,6 +491,8 @@ async function handleExport() {
       // 立即 revoke 会在下载任务解析 blob URL 之前就失效，导致下载被取消
       setTimeout(() => URL.revokeObjectURL(url), 10000)
       ElMessage.success('导出成功')
+    } else {
+      ElMessage.error(res.msg || '导出失败')
     }
   } catch (e) {
     ElMessage.error('导出失败')
@@ -540,6 +577,14 @@ onMounted(async () => {
   disposed = false
   window.addEventListener('keydown', handleGlobalKeydown)
   initTheme()
+  // 最大化/还原图标切换：纯浏览器环境（无 Tauri）调用失败时静默忽略
+  appWindow.isMaximized().then(v => { isMaximized.value = v }).catch(() => {})
+  appWindow
+    .onResized(() => {
+      appWindow.isMaximized().then(v => { isMaximized.value = v }).catch(() => {})
+    })
+    .then(fn => { unlistenResize = fn })
+    .catch(() => {})
   restoreFilters()
   try {
     await loadFromDisk()
@@ -560,6 +605,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   disposed = true
+  unlistenResize?.()
   window.removeEventListener('keydown', handleGlobalKeydown)
   if (refreshTimer) {
     clearTimeout(refreshTimer)
@@ -570,14 +616,14 @@ onUnmounted(() => {
 
 <template>
   <div class="app-manager">
-    <header class="page-header">
-      <div class="header-brand">
-        <div class="brand-icon">
+    <header class="page-header" data-tauri-drag-region>
+      <div class="header-brand" data-tauri-drag-region>
+        <div class="brand-icon" data-tauri-drag-region>
           <el-icon :size="17"><Monitor /></el-icon>
         </div>
-        <div class="brand-text">
-          <h1>App-M</h1>
-          <span class="brand-sub">应用与服务管理器</span>
+        <div class="brand-text" data-tauri-drag-region>
+          <h1 data-tauri-drag-region>App-M</h1>
+          <span class="brand-sub" data-tauri-drag-region>应用与服务管理器</span>
         </div>
       </div>
       <div class="header-actions">
@@ -627,6 +673,32 @@ onUnmounted(() => {
           <el-icon><Plus /></el-icon>
           <span>添加应用</span>
         </button>
+        <div class="win-controls">
+          <button class="win-btn" aria-label="最小化" title="最小化" @click="minimizeWindow">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round">
+              <path d="M3.5 12.5h9" />
+            </svg>
+          </button>
+          <button
+            class="win-btn"
+            :aria-label="isMaximized ? '还原' : '最大化'"
+            :title="isMaximized ? '还原' : '最大化'"
+            @click="toggleMaximize"
+          >
+            <svg v-if="isMaximized" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M5.5 3.5h7v7" />
+              <rect x="3.5" y="5.5" width="7" height="7" rx="1" />
+            </svg>
+            <svg v-else viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round">
+              <rect x="3.5" y="3.5" width="9" height="9" rx="1" />
+            </svg>
+          </button>
+          <button class="win-btn win-close" aria-label="关闭" title="关闭" @click="closeWindow">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round">
+              <path d="M4 4l8 8M12 4l-8 8" />
+            </svg>
+          </button>
+        </div>
       </div>
     </header>
 
@@ -849,6 +921,9 @@ onUnmounted(() => {
   align-items: center;
   flex-shrink: 0;
   gap: 12px;
+  // header 即窗口拖拽区，禁止选中文字以免拖动窗口时闪烁
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .header-brand {
@@ -906,6 +981,40 @@ onUnmounted(() => {
   background: var(--surface-1);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
+}
+
+.win-controls {
+  display: flex;
+  gap: 1px;
+  padding: 2px;
+  margin-left: 4px;
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+}
+
+.win-btn {
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-xs);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-3);
+  transition: background 0.15s ease, color 0.15s ease;
+
+  &:hover {
+    background: var(--surface-2);
+    color: var(--text-1);
+  }
+
+  &.win-close:hover {
+    background: var(--el-color-danger);
+    color: #fff;
+  }
 }
 
 .icon-action {

@@ -126,6 +126,7 @@ pub fn run() {
             commands::get_monitoring,
             commands::toggle_monitoring,
             commands::get_metrics,
+            commands::get_app_runtime_info,
             commands::get_system_info,
             tools::tool_find_process,
             tools::tool_find_port,
