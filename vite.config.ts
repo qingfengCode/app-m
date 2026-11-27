@@ -28,6 +28,23 @@ export default defineConfig(async () => ({
     }),
   ],
 
+  build: {
+    // 拆分 vendor：单包体积可控，依赖不变时命中浏览器缓存
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            { name: "vue", test: /node_modules[\\/](vue|@vue)[\\/]/ },
+            {
+              name: "element-plus",
+              test: /node_modules[\\/](element-plus|@element-plus)[\\/]/,
+            },
+          ],
+        },
+      },
+    },
+  },
+
   clearScreen: false,
   server: {
     port: 1920,

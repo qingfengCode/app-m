@@ -5,7 +5,7 @@
 **把散落在各个项目里的启动命令收进一个桌面窗口：一键启动 / 关闭 / 重启，实时看清每个服务的 CPU、内存、网络与日志。**
 
 [![CI](https://github.com/qingfengCode/app-m/actions/workflows/ci.yml/badge.svg)](https://github.com/qingfengCode/app-m/actions/workflows/ci.yml)
-![version](https://img.shields.io/badge/version-0.1.8-blue)
+![version](https://img.shields.io/badge/version-0.1.9-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078d4)
 ![license](https://img.shields.io/badge/license-MIT-green)
 

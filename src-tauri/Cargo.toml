@@ -1,6 +1,6 @@
 [package]
 name = "app-m"
-version = "0.1.8"
+version = "0.1.9"
 description = "桌面应用管理工具"
 authors = ["tanghan <tanghan@leniugame.cn>"]
 edition = "2021"
@@ -28,6 +28,10 @@ reqwest = { version = "0.12", features = ["stream"] }
 futures-util = "0.3"
 tokio-tungstenite = "0.24"
 notify = "7"
+
+# 减小 dev 构建的 target 体积：调试信息只保留行号表，不含完整 DWARF
+[profile.dev]
+debug = "line-tables-only"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_JobObjects", "Win32_Foundation", "Win32_System_Threading"] }
