@@ -16,6 +16,7 @@
     "test:scripts": "node --test \"scripts/**/*.test.mjs\"",
     "check": "npm run lint && npm run fmt:check && npm run clippy && npm run test && npm run test:scripts",
     "release": "node scripts/build.mjs",
+    "clean:release": "cargo clean --manifest-path src-tauri/Cargo.toml --profile release",
     "version:set": "node scripts/sync-version.mjs"
   },
   "dependencies": {
