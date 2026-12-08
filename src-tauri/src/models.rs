@@ -12,9 +12,10 @@ pub struct MetricPoint {
     pub ts: i64,
     pub cpu: f32,
     pub mem: u64,
-    /// 网络下行速率 (bytes/s)
+    /// 进程 I/O 读取速率 (bytes/s)。取自系统的 IO 计数器，含文件、网络与设备 I/O，
+    /// 不是纯粹的网络流量；字段名沿用 net_in / net_out，前后端接口保持不变
     pub net_in: f32,
-    /// 网络上行速率 (bytes/s)
+    /// 进程 I/O 写入速率 (bytes/s)，口径同 [`MetricPoint::net_in`]
     pub net_out: f32,
 }
 
@@ -166,6 +167,13 @@ pub struct BatchStartResult {
     pub failed: Vec<StartFailure>,
 }
 
+/// 批量关闭的结果汇总。终止失败的条目保留运行状态，不算进已关闭
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchStopResult {
+    pub stopped: Vec<String>,
+    pub failed: Vec<StartFailure>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppInstance {
     pub config: AppConfig,
@@ -191,14 +199,28 @@ pub struct AppInstance {
     pub server_port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_reason: Option<String>,
+    /// 退出自动重启是否生效。只有本程序亲手启动（或重新接管）的进程意外退出才会被拉起；
+    /// 手动停止之后、刚添加 / 导入、上次会话遗留的未运行应用都是 false——
+    /// 它们不是「意外退出」，否则会在管理器启动时被凭空自动拉起。
+    /// 只存在于内存中，不随配置落盘
     #[serde(skip)]
-    pub manual_stop: bool,
+    pub auto_restart_armed: bool,
+    /// 正在启动（spawn 及等待子进程树稳定，约 0.3~1.5 秒）。
+    /// 期间实例仍留在列表里，用来拒绝重复启动以及并发的编辑 / 删除
+    #[serde(skip)]
+    pub starting: bool,
     /// 已发送停止信号、等待进程退出；后台刷新检测到进程退出后清除
     #[serde(default)]
     pub stopping: bool,
     /// 发送停止信号的时刻（Unix 秒），用于关闭超时检测
     #[serde(skip)]
     pub stop_requested_at: Option<i64>,
+    /// 本次启动时日志缓冲的游标（见 [`LogSink::entries_since`]）。
+    /// 日志方式的就绪探测只认它之后的输出：缓冲区里还留着上一轮的日志，
+    /// 关键字在其中出现过的话，新进程还没来得及输出就会被判定为就绪。
+    /// 只存在于内存中，不随配置落盘
+    #[serde(skip)]
+    pub log_cursor: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -267,6 +289,9 @@ pub fn now_ts() -> i64 {
 /// 这样程序重启后日志不会像以前那样全部丢失，也方便用编辑器检索历史。
 pub struct LogSink {
     pub entries: Vec<LogEntry>,
+    /// 累计写入的条数，只增不减。缓冲区超过上限会丢掉最旧的条目，下标会跟着漂移，
+    /// 它不会——用作日志游标，见 [`LogSink::entries_since`]
+    pub pushed: u64,
     pub file: Option<std::fs::File>,
     pub file_path: Option<std::path::PathBuf>,
     pub file_size: u64,
@@ -282,6 +307,8 @@ impl LogSink {
             None => (None, 0),
         };
         Self {
+            // 回填的历史条目算作已写入的前 N 条，之后的序号接着往后排
+            pushed: entries.len() as u64,
             entries,
             file,
             file_path,
@@ -289,7 +316,21 @@ impl LogSink {
         }
     }
 
+    /// 下一条写入的序号。在进程启动的瞬间取一次，之后只认序号不小于它的条目
+    pub fn cursor(&self) -> u64 {
+        self.pushed
+    }
+
+    /// 序号不小于 `cursor` 的条目（序号即该条是累计写入的第几条，从 0 起）。
+    /// 游标早于缓冲区现存的最早一条时返回全部
+    pub fn entries_since(&self, cursor: u64) -> &[LogEntry] {
+        let first = self.pushed.saturating_sub(self.entries.len() as u64);
+        let skip = cursor.saturating_sub(first).min(self.entries.len() as u64);
+        &self.entries[skip as usize..]
+    }
+
     pub fn push(&mut self, level: &str, content: &str) {
+        self.pushed += 1;
         self.entries.push(LogEntry {
             timestamp: now_ts(),
             level: level.to_string(),
@@ -397,9 +438,16 @@ pub struct HealthState {
     pub consecutive_failures: u32,
     pub last_check_at: i64,
     pub healthy: bool,
-    /// 健康检查触发过的重启时刻（Unix 秒），用于退避与每小时上限
+    /// 健康检查触发过的重启时刻（Unix 秒），用于退避与每小时上限。
+    /// 重启应用时必须保留，否则次数永远累计不到上限
     pub restart_times: Vec<i64>,
+    /// 「重启次数已达上限」是否已提示过（每次进入该状态只提示一次）
+    pub limit_reported: bool,
 }
+
+/// 退出原因后缀：标记该应用正在被退出自动重启拉起。
+/// 重启被暂停时要把它去掉，否则卡片横幅会一直显示「自动重启中」
+pub const AUTO_RESTART_HINT: &str = " (自动重启中...)";
 
 pub struct AppState {
     pub apps: Mutex<HashMap<String, AppInstance>>,
@@ -425,9 +473,15 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(data_dir: String) -> Self {
-        let job_object = JobObject::new().expect("Failed to create Job Object");
+        let job_object = JobObject::new();
         let logs_dir = std::path::Path::new(&data_dir).join("logs");
         std::fs::create_dir_all(&logs_dir).ok();
+        if !job_object.is_available() {
+            append_error_log(
+                std::path::Path::new(&data_dir),
+                "创建 Job Object 失败：本程序异常退出时，由它启动的子进程可能残留在后台",
+            );
+        }
         Self {
             apps: Mutex::new(HashMap::new()),
             system: Mutex::new(System::new()),
@@ -513,7 +567,8 @@ impl AppState {
         std::path::PathBuf::from(self.app_data_dir.lock().unwrap().clone())
     }
 
-    /// 清掉运行期探测状态（停止 / 重启时调用）
+    /// 清掉运行期探测状态与退出自动重启的额度。用户发起的启动 / 重启与删除应用时调用：
+    /// 提示里承诺过「手动启动可恢复」，上一轮崩溃把额度耗尽后，手动拉起的进程再挂必须还能被自动重启
     pub fn reset_health(&self, id: &str) {
         self.health.lock().unwrap().remove(id);
         self.exit_restarts.lock().unwrap().remove(id);
@@ -648,9 +703,208 @@ pub struct PersistData {
     pub apps: Vec<AppInstance>,
 }
 
+/// 端到端测试共用的隔离环境。
+///
+/// 用 Tauri 的模拟运行时搭一个真实的 App，配上指向临时目录的 AppState：监控循环与各个命令
+/// 都能带着真实进程跑一遍，又不创建窗口、不发系统通知、不碰用户真实的配置目录
+#[cfg(all(test, target_os = "windows"))]
+pub(crate) mod test_support {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
+    use tauri::{Manager, State};
+
+    // 把 tauri-build 生成的应用清单（声明依赖 Common Controls v6）链接进测试程序。
+    //
+    // tauri-build 只把这份资源链接给可执行目标。链接了 Tauri 的测试程序同样会导入只在
+    // Common Controls v6 里才有的入口点（如 TaskDialogIndirect），没有清单就以
+    // STATUS_ENTRYPOINT_NOT_FOUND 启动失败。cargo 没有"只给库自带的单元测试程序加链接参数"
+    // 的指令，只能在测试构建里用链接声明带上它（build.rs 负责把输出目录加进库搜索路径）。
+    //
+    // 那份资源是 rc.exe 编出的 `.res`（只是起了个 `.lib` 的名字），里面没有符号，而 rustc
+    // 只保留"被用到"的 extern 块上的链接声明。所以声明一个本模块自己定义的符号来顶替：
+    // 链接器在同一个程序里就找得到它，资源则随这个库一起被带进来
+    #[cfg(target_env = "msvc")]
+    #[link(name = "resource", kind = "static")]
+    extern "C" {
+        fn app_m_test_manifest_anchor();
+    }
+
+    mod anchor {
+        #[cfg(target_env = "msvc")]
+        #[no_mangle]
+        extern "C" fn app_m_test_manifest_anchor() {}
+    }
+
+    pub fn link_app_manifest() {
+        #[cfg(target_env = "msvc")]
+        // SAFETY: 调用的是上面定义的空函数
+        unsafe {
+            app_m_test_manifest_anchor();
+        }
+    }
+
+    pub struct TestApp {
+        /// 用 Option 包一层：清理临时目录之前必须先销毁 App（日志文件句柄、Job 都挂在它上面）
+        app: Option<tauri::App<MockRuntime>>,
+        data_dir: std::path::PathBuf,
+        /// 临时目录是否由这个实例负责清理（接管现成目录的不清理）
+        owns_data_dir: bool,
+    }
+
+    impl TestApp {
+        /// `tag` 用来区分各测试的临时目录，传测试名即可
+        pub fn new(tag: &str) -> Self {
+            Self::build(tag, |builder| builder)
+        }
+
+        /// 新建一个临时的数据目录。`configure` 在构建前再配置一次 Builder，
+        /// 比如挂上与正式运行时相同的命令分发
+        pub fn build(
+            tag: &str,
+            configure: impl FnOnce(tauri::Builder<MockRuntime>) -> tauri::Builder<MockRuntime>,
+        ) -> Self {
+            let data_dir =
+                std::env::temp_dir().join(format!("app-m-test-{}-{tag}", std::process::id()));
+            // 上一次测试进程异常退出时可能留下同名目录
+            let _ = std::fs::remove_dir_all(&data_dir);
+            std::fs::create_dir_all(&data_dir).expect("应能创建临时数据目录");
+            let mut app = Self::with_data_dir(data_dir, configure);
+            app.owns_data_dir = true;
+            app
+        }
+
+        /// 接管一个现成的数据目录（比如上一个会话留下的），测试结束时不动它。
+        /// `configure` 在构建前再配置一次 Builder，比如挂上与正式运行时相同的命令分发
+        pub fn with_data_dir(
+            data_dir: std::path::PathBuf,
+            configure: impl FnOnce(tauri::Builder<MockRuntime>) -> tauri::Builder<MockRuntime>,
+        ) -> Self {
+            link_app_manifest();
+            let builder = configure(
+                mock_builder().manage(AppState::new(data_dir.to_string_lossy().into_owned())),
+            );
+            let app = builder
+                .build(mock_context(noop_assets()))
+                .expect("应能搭出测试用的 App");
+            Self {
+                app: Some(app),
+                data_dir,
+                owns_data_dir: false,
+            }
+        }
+
+        pub fn app(&self) -> &tauri::App<MockRuntime> {
+            self.app.as_ref().expect("App 已销毁")
+        }
+
+        pub fn handle(&self) -> tauri::AppHandle<MockRuntime> {
+            self.app().handle().clone()
+        }
+
+        pub fn state(&self) -> State<'_, AppState> {
+            self.app().state::<AppState>()
+        }
+
+        /// 临时数据目录：apps.json、应用日志都落在这里
+        pub fn data_dir(&self) -> &std::path::Path {
+            &self.data_dir
+        }
+    }
+
+    impl Drop for TestApp {
+        fn drop(&mut self) {
+            // 先销毁 App：AppState 随之释放，Job 句柄关闭，它启动的进程全部结束
+            drop(self.app.take());
+            std::thread::sleep(Duration::from_millis(100));
+            if self.owns_data_dir {
+                let _ = std::fs::remove_dir_all(&self.data_dir);
+            }
+        }
+    }
+
+    /// 一个命令应用的最小配置，各测试按需改字段
+    pub fn command_app(name: &str, command: &str) -> AddAppParams {
+        AddAppParams {
+            name: name.to_string(),
+            app_type: Some(AppType::Command),
+            command: command.to_string(),
+            work_dir: None,
+            description: None,
+            color: None,
+            auto_start: None,
+            group: None,
+            env_vars: None,
+            delay_seconds: None,
+            static_server: None,
+            url: None,
+            watch_restart: None,
+            watch_dirs: None,
+            exit_restart: None,
+            ready_check: None,
+            ready_check_value: None,
+            ready_timeout_secs: None,
+            health_check: None,
+            health_check_value: None,
+            health_interval_secs: None,
+            health_failure_threshold: None,
+            max_health_restarts: None,
+        }
+    }
+
+    /// 添加应用，返回它的 id
+    pub fn add_test_app(state: &State<'_, AppState>, params: AddAppParams) -> String {
+        let name = params.name.clone();
+        match crate::commands::add_app(state.clone(), params) {
+            Ok(result) => match result.data {
+                Some(config) => config.id,
+                None => panic!("添加应用 {name} 失败: {}", result.msg),
+            },
+            Err(e) => panic!("添加应用 {name} 失败: {e}"),
+        }
+    }
+
+    /// 实例当前状态的快照
+    pub fn instance_of(state: &State<'_, AppState>, id: &str) -> AppInstance {
+        state
+            .apps
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .expect("应用应存在")
+    }
+
+    /// 应用日志的全部内容（逐行）
+    pub fn log_lines(state: &State<'_, AppState>, id: &str) -> Vec<String> {
+        let sink = state.log_buffers.lock().unwrap().get(id).cloned();
+        let Some(sink) = sink else {
+            return Vec::new();
+        };
+        let lines = sink
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .map(|e| e.content.clone())
+            .collect();
+        lines
+    }
+
+    /// 等到条件成立；超时就把上下文写进 panic 信息。
+    /// 进程的启动、退出、被 taskkill 之后从进程表消失都要时间，断言前统一用它等
+    pub fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !condition() {
+            assert!(Instant::now() < deadline, "等待超时：{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 #[cfg(test)]
 mod log_sink_tests {
-    use super::{read_tail_entries, LogSink, MAX_LOGS};
+    use super::{read_tail_entries, LogEntry, LogSink, MAX_LOGS};
 
     fn temp_path(tag: &str) -> std::path::PathBuf {
         let mut p = std::env::temp_dir();
@@ -708,5 +962,52 @@ mod log_sink_tests {
         assert_eq!(restored.len(), 1);
         assert_eq!(restored[0].content, "合法行");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// 游标只前进不回退：缓冲区丢掉最旧的条目之后，游标之前的条目也不会重新出现在窗口里
+    #[test]
+    fn entries_since_keeps_older_entries_out_of_the_window() {
+        let mut sink = LogSink::new(Vec::new(), None);
+        for i in 0..(MAX_LOGS + 50) {
+            sink.push("info", &format!("第 {} 行", i));
+        }
+        assert_eq!(sink.entries[0].content, format!("第 {} 行", 50));
+        // 游标落在早已被丢弃的条目上：返回全部现存条目
+        assert_eq!(sink.entries_since(0).len(), MAX_LOGS);
+
+        sink.push("info", "上一轮的最后一行");
+        let cursor = sink.cursor();
+        sink.push("info", "上一轮的关键字");
+        // 新一轮启动时取的游标
+        let after_restart = sink.cursor();
+        sink.push("info", "新一轮的第一行");
+
+        // 上一轮的关键字还在缓冲区里，但重启之后取的窗口看不见它
+        let window = sink.entries_since(after_restart);
+        assert_eq!(window.len(), 1);
+        assert_eq!(window[0].content, "新一轮的第一行");
+        // 从更早的游标起看，上一轮的输出才在窗口里
+        let window = sink.entries_since(cursor);
+        assert_eq!(window.len(), 2);
+        assert_eq!(window[0].content, "上一轮的关键字");
+    }
+
+    /// 回填的历史条目也占序号：游标从「已写入的条数」接着排，历史条目不会被算进之后的窗口
+    #[test]
+    fn restored_entries_are_numbered_before_new_ones() {
+        let entries = vec![
+            LogEntry {
+                timestamp: 1,
+                level: "info".to_string(),
+                content: "上一轮遗留".to_string(),
+            };
+            3
+        ];
+        let mut sink = LogSink::new(entries, None);
+        let cursor = sink.cursor();
+        assert_eq!(cursor, 3);
+        assert_eq!(sink.entries_since(cursor).len(), 0);
+        sink.push("info", "本次启动");
+        assert_eq!(sink.entries_since(cursor).len(), 1);
     }
 }

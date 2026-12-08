@@ -1,7 +1,7 @@
 // 版本号计算与写入的单元测试（node --test）。
 // 自增逻辑出错很隐蔽（0.1.9 → 0.1.10 写成 0.2.0），所以单独覆盖。
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -37,8 +37,15 @@ test('版本号格式校验要求三段式', () => {
   assert.ok(!isValidVersion(undefined))
 })
 
-test('写入三处文件且保持格式不变', () => {
-  const root = mkdtempSync(join(tmpdir(), 'appm-version-'))
+// 两个写入测试各建一个临时目录，断言完就删：否则每跑一次测试就在系统临时目录里留一个
+const tempProject = (t, prefix) => {
+  const root = mkdtempSync(join(tmpdir(), prefix))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  return root
+}
+
+test('写入三处文件且保持格式不变', (t) => {
+  const root = tempProject(t, 'appm-version-')
   const targets = {
     'package.json': '{\n  "name": "x",\n  "version": "0.1.2",\n  "private": true\n}\n',
     'src-tauri/tauri.conf.json': '{\n  "productName": "x",\n  "version": "0.1.2",\n  "identifier": "a.b"\n}\n',
@@ -62,8 +69,8 @@ test('写入三处文件且保持格式不变', () => {
   }
 })
 
-test('README 存在时同步版本徽章', () => {
-  const root = mkdtempSync(join(tmpdir(), 'appm-version-readme-'))
+test('README 存在时同步版本徽章', (t) => {
+  const root = tempProject(t, 'appm-version-readme-')
   const targets = {
     'package.json': '{\n  "name": "x",\n  "version": "0.1.2"\n}\n',
     'src-tauri/tauri.conf.json': '{\n  "productName": "x",\n  "version": "0.1.2"\n}\n',

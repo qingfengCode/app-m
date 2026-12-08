@@ -21,7 +21,12 @@ pub async fn start_static_server(
     let port = config.port;
     let root_dir = config.root_dir.clone();
     let spa_mode = config.spa_mode;
-    let index_file = config.index_file.clone();
+    // 首页文件名留空时 `root_dir.join("")` 就是根目录本身，目录首页会全部 404
+    let index_file = if config.index_file.trim().is_empty() {
+        "index.html".to_string()
+    } else {
+        config.index_file.clone()
+    };
     let proxy_rules = config.proxy_rules.clone();
 
     let root = PathBuf::from(&root_dir);
@@ -91,6 +96,20 @@ struct ServerState {
 
 fn sanitize_path(path: &str, root: &PathBuf) -> Option<PathBuf> {
     let decoded = percent_decode(path)?;
+    // 只接受纯相对路径（逐段都是普通目录名 / 文件名）。URL 路径以 `/` 分段，
+    // 盘符、UNC、根相对（`C:`、`\\host\share`、`\x`）或 `..` 只可能是构造出来的。
+    // 必须在 join 之前拦：这些路径在 Windows 上会把 root 整个替换掉，随后的
+    // canonicalize 就会真的去访问它——目标是远程主机时，本机会带着登录凭据去发起
+    // SMB 连接，工作线程也会一直阻塞到超时
+    let is_relative = std::path::Path::new(&decoded).components().all(|c| {
+        matches!(
+            c,
+            std::path::Component::Normal(_) | std::path::Component::CurDir
+        )
+    });
+    if !is_relative {
+        return None;
+    }
     let file_path = root.join(&decoded);
     match file_path.canonicalize() {
         Ok(canonical) => {
@@ -150,13 +169,43 @@ fn match_proxy_rule<'a>(path: &str, rules: &'a [ProxyRule]) -> Option<&'a ProxyR
     best_match
 }
 
-/// 跨域头：只加在被代理的后端响应上（本地静态文件不加，避免被任意网站读取）
+/// 给被代理的后端响应补跨域头（本地静态文件不加，避免被任意网站读取）
 fn with_cors(mut builder: axum::http::response::Builder) -> axum::http::response::Builder {
     builder = builder
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .header(header::ACCESS_CONTROL_ALLOW_METHODS, "*")
         .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "*");
     builder
+}
+
+/// 跨域预检响应：直接回 204，不必打扰后端。
+///
+/// 放行的方法与请求头照抄预检里声明的，没声明才回 `*`。不能图省事一律回 `*`：
+/// 按 Fetch 规范，`Access-Control-Allow-Headers: *` 不匹配 `Authorization` 这类凭据头，
+/// 带 token 的跨域接口会直接卡在预检——浏览器端只报一句 CORS 错误，很难定位
+fn preflight_response(req_headers: &HeaderMap) -> Response {
+    let requested = |name: &str| {
+        req_headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    Response::builder()
+        .status(StatusCode::NO_CONTENT)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            requested("access-control-request-method").unwrap_or_else(|| "*".to_string()),
+        )
+        .header(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            requested("access-control-request-headers").unwrap_or_else(|| "*".to_string()),
+        )
+        .header(header::ACCESS_CONTROL_MAX_AGE, "600")
+        .body(Body::empty())
+        .unwrap_or_else(|_| (StatusCode::NO_CONTENT, "").into_response())
 }
 
 /// 转发给后端的重写路径。
@@ -631,31 +680,23 @@ async fn proxy_request(rule: &ProxyRule, req: Request, client: &reqwest::Client)
         format!("{}{}{}", target, path, query)
     };
 
-    // 跨域预检：直接回 204，不必打扰后端（等价于原先 CorsLayer::permissive 的行为）
+    // 跨域预检：直接回 204，不必打扰后端
     if req.method() == Method::OPTIONS
         && req
             .headers()
             .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD)
     {
-        let resp = with_cors(
-            Response::builder()
-                .status(StatusCode::NO_CONTENT)
-                .header(header::ACCESS_CONTROL_MAX_AGE, "600"),
-        )
-        .body(Body::empty())
-        .unwrap_or_else(|_| (StatusCode::NO_CONTENT, "").into_response());
-        return resp;
+        return preflight_response(req.headers());
     }
 
-    let method = match *req.method() {
-        Method::GET => reqwest::Method::GET,
-        Method::POST => reqwest::Method::POST,
-        Method::PUT => reqwest::Method::PUT,
-        Method::DELETE => reqwest::Method::DELETE,
-        Method::PATCH => reqwest::Method::PATCH,
-        Method::HEAD => reqwest::Method::HEAD,
-        Method::OPTIONS => reqwest::Method::OPTIONS,
-        _ => reqwest::Method::GET,
+    // 原样转发方法名：此前没逐个列出的一律按 GET 转发，等于把写操作悄悄变成读操作
+    let method = match reqwest::Method::from_bytes(req.method().as_str().as_bytes()) {
+        Ok(m) => m,
+        Err(_) => {
+            return with_cors(Response::builder().status(StatusCode::NOT_IMPLEMENTED))
+                .body(Body::empty())
+                .unwrap_or_else(|_| (StatusCode::NOT_IMPLEMENTED, "").into_response())
+        }
     };
 
     let (parts, body) = req.into_parts();
@@ -707,11 +748,10 @@ async fn proxy_request(rule: &ProxyRule, req: Request, client: &reqwest::Client)
 
             if let Some(headers_mut) = builder.headers_mut() {
                 for (key, value) in resp_headers.iter() {
-                    let key_str = key.as_str();
-                    if matches!(
-                        key_str,
-                        "content-encoding" | "transfer-encoding" | "connection"
-                    ) {
+                    // content-encoding 必须原样透传：reqwest 没开自动解压（请求侧也已去掉
+                    // accept-encoding），这里拿到的是后端压缩后的原始字节，剔掉这个头等于让
+                    // 浏览器把压缩字节当明文解析。真解压了的话 reqwest 自己会摘掉它
+                    if matches!(key.as_str(), "transfer-encoding" | "connection") {
                         continue;
                     }
                     // 必须用 append：insert 会把同名多值头（典型是 Set-Cookie）压成最后一个
@@ -725,7 +765,11 @@ async fn proxy_request(rule: &ProxyRule, req: Request, client: &reqwest::Client)
         }
         Err(e) => {
             let msg = format!("Proxy error: {}", e);
-            (StatusCode::BAD_GATEWAY, msg).into_response()
+            // 失败响应同样带上 CORS 头：跨域调用方才读得到这个 502，
+            // 否则浏览器端只报一句 CORS 错误，「后端没起来」这类问题很难定位
+            with_cors(Response::builder().status(StatusCode::BAD_GATEWAY))
+                .body(Body::from(msg))
+                .unwrap_or_else(|_| (StatusCode::BAD_GATEWAY, "Proxy Error").into_response())
         }
     }
 }
@@ -843,6 +887,54 @@ mod range_tests {
 }
 
 #[cfg(test)]
+mod sanitize_tests {
+    use super::sanitize_path;
+    use std::path::PathBuf;
+
+    /// 建一个临时根目录并放入文件，返回规范化后的路径。
+    /// sanitize_path 拿 canonicalize 的结果做前缀比对，root 必须也是规范形式
+    /// （start_static_server 同样先规范化；temp_dir() 可能是 `ADMINI~1` 这样的短路径）
+    fn temp_root(tag: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("app-m-sanitize-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("index.html"), "<html></html>").unwrap();
+        std::fs::write(root.join("sub").join("a.js"), "").unwrap();
+        root.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn relative_paths_inside_root_are_accepted() {
+        let root = temp_root("ok");
+        for path in ["index.html", "sub/a.js", "sub%2Fa.js", "./index.html"] {
+            let got = sanitize_path(path, &root).unwrap_or_else(|| panic!("{path} 应被接受"));
+            assert!(got.starts_with(&root), "{path} 逃出了根目录");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 盘符 / UNC / 根相对 / 上跳路径必须在访问文件系统之前被拒绝：
+    /// 仅靠 canonicalize 之后的前缀校验，挡不住 Windows 上会真正去访问目标的 UNC 路径
+    #[test]
+    fn rooted_or_escaping_paths_are_rejected() {
+        let root = temp_root("bad");
+        for path in [
+            "%5C%5Cevil.example%5Cshare%5Cf", // \\evil.example\share\f
+            "C:%5CWindows%5Cwin.ini",
+            "%5CWindows", // \Windows
+            "..%5C..%5Cx",
+            "sub%5C..%5C..%5Cx",
+            "%2Fetc%2Fpasswd",
+            "index.html%00.txt",
+        ] {
+            assert!(sanitize_path(path, &root).is_none(), "{path} 不应被接受");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
 mod proxy_rule_tests {
     use super::{match_proxy_rule, rewrite_path};
     use crate::models::ProxyRule;
@@ -892,5 +984,150 @@ mod proxy_rule_tests {
         assert_eq!(rewrite_path("/api/", "/api"), "/");
         // catch-all 规则：原样转发
         assert_eq!(rewrite_path("/foo/bar", ""), "/foo/bar");
+    }
+}
+
+#[cfg(test)]
+mod preflight_tests {
+    use super::preflight_response;
+    use axum::http::{header, HeaderMap, StatusCode};
+
+    /// 浏览器规范里 `*` 不匹配 Authorization 这类凭据头：
+    /// 预检必须把请求方声明的头逐个放行，带 token 的跨域接口才连得上
+    #[test]
+    fn requested_credentials_header_is_echoed_instead_of_wildcard() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ACCESS_CONTROL_REQUEST_METHOD,
+            "DELETE".parse().unwrap(),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_REQUEST_HEADERS,
+            "authorization,content-type".parse().unwrap(),
+        );
+
+        let resp = preflight_response(&headers);
+
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert_eq!(resp.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        assert_eq!(
+            resp.headers()[header::ACCESS_CONTROL_ALLOW_METHODS],
+            "DELETE"
+        );
+        assert_eq!(
+            resp.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS],
+            "authorization,content-type"
+        );
+    }
+
+    /// 没声明请求头的预检退回通配符
+    #[test]
+    fn wildcard_is_used_when_nothing_is_requested() {
+        let resp = preflight_response(&HeaderMap::new());
+
+        assert_eq!(resp.headers()[header::ACCESS_CONTROL_ALLOW_METHODS], "*");
+        assert_eq!(resp.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS], "*");
+    }
+}
+
+#[cfg(test)]
+mod proxy_header_tests {
+    use super::{proxy_request, ProxyRule};
+    use axum::body::{to_bytes, Body};
+    use axum::http::{header, Request, StatusCode};
+
+    /// 起一个本地后端并返回指向它的代理规则。后端把预先压缩好的正文原样返回，
+    /// 并带两条 Set-Cookie——正是逐值透传最容易出问题的两种响应头
+    async fn backend_returning_raw_gzip() -> ProxyRule {
+        let backend = axum::Router::new().fallback(|| async {
+            // 第二条 Set-Cookie 必须用 append 加：axum 对数组形式的响应头是逐个 insert 的，
+            // 写成 `[(SET_COOKIE, "a=1"), (SET_COOKIE, "b=2")]` 的话后端自己就只剩最后一条
+            let mut builder = axum::http::response::Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_ENCODING, "gzip")
+                .header(header::SET_COOKIE, "a=1");
+            builder
+                .headers_mut()
+                .unwrap()
+                .append(header::SET_COOKIE, "b=2".parse().unwrap());
+            builder
+                // gzip 魔数开头的一段原始字节：不是合法 UTF-8，正好用来验证逐字节透传
+                .body(Body::from(&b"\x1f\x8b\x08\x00"[..]))
+                .unwrap()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, backend).await.unwrap();
+        });
+
+        ProxyRule {
+            path: "/api".to_string(),
+            target: format!("http://{}", addr),
+            rewrite: true,
+        }
+    }
+
+    /// reqwest 没有开启自动解压，拿到的是后端压缩后的原始字节：Content-Encoding 必须跟着正文
+    /// 一起透传，剔掉它浏览器就会把 gzip 字节当明文解析。同名多值的 Set-Cookie 也不能被压成一条
+    #[tokio::test]
+    async fn proxied_response_keeps_content_encoding_and_every_set_cookie() {
+        let rule = backend_returning_raw_gzip().await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/data")
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = proxy_request(&rule, req, &client).await;
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_ENCODING).unwrap(),
+            "gzip"
+        );
+        let cookies: Vec<_> = resp
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(cookies, ["a=1", "b=2"]);
+        assert_eq!(
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
+            "*"
+        );
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&body[..], b"\x1f\x8b\x08\x00");
+    }
+
+    /// 带凭据头的预检经代理入口（OPTIONS + Access-Control-Request-Method）走的是预检分支，
+    /// 不会打到后端，放行的请求头照抄预检里的声明
+    #[tokio::test]
+    async fn preflight_with_credentials_header_is_answered_without_hitting_backend() {
+        let rule = backend_returning_raw_gzip().await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let req = Request::builder()
+            .method("OPTIONS")
+            .uri("/api/data")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .header(
+                header::ACCESS_CONTROL_REQUEST_HEADERS,
+                "authorization,content-type",
+            )
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = proxy_request(&rule, req, &client).await;
+
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert_eq!(resp.headers()[header::ACCESS_CONTROL_ALLOW_METHODS], "POST");
+        assert_eq!(
+            resp.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS],
+            "authorization,content-type"
+        );
     }
 }

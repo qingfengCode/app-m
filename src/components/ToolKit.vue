@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 
 defineOptions({ name: 'ToolKit' })
@@ -8,7 +8,7 @@ import { errorMessage } from '../utils/error'
 import { Search, Delete, Position, RefreshRight, Plus } from '@element-plus/icons-vue'
 import type { CommandResult, ProcessItem, PortMapping, HostsEntry } from '../types/app'
 
-defineProps<{
+const props = defineProps<{
   visible: boolean
 }>()
 
@@ -128,14 +128,23 @@ async function loadHosts() {
 }
 
 async function saveHosts() {
-  if (hostsEntries.value.length === 0) {
-    ElMessage.warning('没有可保存的条目')
-    return
-  }
   const hasEmpty = hostsEntries.value.some(e => !e.ip.trim() || !e.host.trim())
   if (hasEmpty) {
     ElMessage.warning('存在空的 IP 或主机名，请检查')
     return
+  }
+  if (hostsEntries.value.length === 0) {
+    // 列表为空也要能保存，否则最后一条永远删不掉；只是保存后 hosts 文件里
+    // 不再有任何解析条目（原文件会自动备份），先确认一下
+    try {
+      await ElMessageBox.confirm(
+        '列表已经为空，保存后 hosts 文件里将不再有任何解析条目。确定继续吗？',
+        '确认保存',
+        { confirmButtonText: '保存', cancelButtonText: '取消', type: 'warning' }
+      )
+    } catch {
+      return
+    }
   }
   hostsSaving.value = true
   try {
@@ -201,12 +210,29 @@ function cancelHostsEdit() {
   loadHosts()
 }
 
+// 弹窗关闭后，上次读到的 hosts 条目还留在组件里（状态在 ToolKit 里，不在弹窗插槽里）。
+// 重新打开时：没有未保存的改动就重读文件——磁盘上的内容可能已被别的程序改过，
+// 停在旧列表上继续保存会把它悄悄覆盖掉；有草稿则原样保留，免得误关一次弹窗就丢
+let hostsStale = false
+
 // el-tabs 的 tab-change 事件参数是 string | number，这里统一成字符串再比较
 function handleTabChange(tab: string | number) {
-  if (String(tab) === 'hosts' && hostsEntries.value.length === 0) {
+  if (String(tab) === 'hosts' && (hostsStale || hostsEntries.value.length === 0)) {
+    hostsStale = false
     loadHosts()
   }
 }
+
+watch(
+  () => props.visible,
+  (val) => {
+    if (!val) return
+    hostsStale = !hostsEditing.value
+    if (activeTab.value === 'hosts') {
+      handleTabChange('hosts')
+    }
+  }
+)
 
 function handleClose() {
   emit('update:visible', false)

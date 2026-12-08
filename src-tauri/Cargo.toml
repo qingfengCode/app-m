@@ -29,9 +29,14 @@ futures-util = "0.3"
 tokio-tungstenite = "0.24"
 notify = "7"
 
+[dev-dependencies]
+# 端到端测试用 Tauri 的模拟运行时搭出真实的 App + AppState：
+# 监控循环与各命令要能在不创建窗口、不碰真实配置目录的前提下带着真实进程跑一遍
+tauri = { version = "2", features = ["test"] }
+
 # 减小 dev 构建的 target 体积：调试信息只保留行号表，不含完整 DWARF
 [profile.dev]
 debug = "line-tables-only"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_JobObjects", "Win32_Foundation", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_System_JobObjects", "Win32_Foundation", "Win32_System_Threading", "Win32_Globalization"] }

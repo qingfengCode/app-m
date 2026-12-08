@@ -320,30 +320,33 @@ async function handleSubmit() {
   submitting.value = true
   try {
     const watchDirs = form.value.watch_dirs.filter(d => d.trim() !== '')
+    const isCommand = appType.value === 'Command'
     const payload = {
       name: form.value.name,
       app_type: appType.value,
-      command: appType.value === 'Command' ? form.value.command : '',
+      command: isCommand ? form.value.command : '',
       work_dir: form.value.work_dir || null,
       description: form.value.description || null,
       color: form.value.color || null,
       auto_start: form.value.auto_start,
       group: form.value.group || null,
-      env_vars: appType.value === 'Command' ? buildEnvVars() : null,
+      env_vars: isCommand ? buildEnvVars() : null,
       delay_seconds: form.value.delay_seconds,
       static_server: buildStaticServer(),
-      url: appType.value === 'Command' ? (form.value.url || null) : null,
-      ready_check: form.value.ready_check,
-      ready_check_value: form.value.ready_check_value || null,
+      url: isCommand ? (form.value.url || null) : null,
+      // 下面几项只对命令应用有意义，静态服务器下表单里也不展示。「复制为新增」时可以把
+      // 命令应用切换成静态服务器，被复制的开关会原样带过来，在这里顺手归零
+      watch_restart: isCommand && form.value.watch_restart,
+      exit_restart: isCommand && form.value.exit_restart,
+      ready_check: isCommand ? form.value.ready_check : 'None',
+      ready_check_value: isCommand ? (form.value.ready_check_value || null) : null,
       ready_timeout_secs: form.value.ready_timeout_secs,
-      health_check: form.value.health_check,
-      health_check_value: form.value.health_check_value || null,
+      health_check: isCommand ? form.value.health_check : 'None',
+      health_check_value: isCommand ? (form.value.health_check_value || null) : null,
       health_interval_secs: form.value.health_interval_secs,
       health_failure_threshold: form.value.health_failure_threshold,
       max_health_restarts: form.value.max_health_restarts,
-      watch_restart: form.value.watch_restart,
-      watch_dirs: watchDirs.length > 0 ? watchDirs : null,
-      exit_restart: form.value.exit_restart
+      watch_dirs: watchDirs.length > 0 ? watchDirs : null
     }
 
     if (isEdit.value && props.editingApp) {
@@ -393,6 +396,7 @@ function handleClose() {
       ref="formRef"
       :model="form"
       :rules="formRules"
+      :validate-on-rule-change="false"
       label-position="top"
       class="app-form"
     >
@@ -577,16 +581,23 @@ function handleClose() {
         <el-tab-pane label="运行" name="run">
           <div class="form-grid">
             <el-form-item label="启动延迟">
-              <div class="inline-row">
-                <el-input-number
-                  v-model="form.delay_seconds"
-                  :min="0"
-                  :max="300"
-                  :step="1"
-                  controls-position="right"
-                  class="num-sm"
-                />
-                <span class="inline-suffix">秒（批量启动时）</span>
+              <div class="field-stack">
+                <div class="inline-row">
+                  <el-input-number
+                    v-model="form.delay_seconds"
+                    :min="0"
+                    :max="300"
+                    :step="1"
+                    controls-position="right"
+                    class="num-sm"
+                  />
+                  <span class="inline-suffix">秒</span>
+                </div>
+                <!-- 单个启动同样会等这么久：此前写的是"批量启动时"，与实际行为不符 -->
+                <div class="field-hint">
+                  每次启动该应用前的等待时间，单个启动与批量启动都会生效。
+                  批量启动时可用它给前置应用多留一点时间（前一个应用就绪或超时后才开始计时）。
+                </div>
               </div>
             </el-form-item>
 
@@ -607,16 +618,20 @@ function handleClose() {
               <div class="field-hint">进程意外退出时自动重新启动，手动停止不会触发。</div>
             </el-form-item>
 
-            <el-form-item label="文件监控">
+            <!-- 静态服务器每次请求都读磁盘，不提供文件监控：重启它没有收益，只有端口重绑失败的风险 -->
+            <el-form-item v-if="appType === 'Command'" label="文件监控">
               <el-switch
                 v-model="form.watch_restart"
                 active-text="改动自动重启"
                 inactive-text="关闭"
               />
-              <div class="field-hint">监控目录内文件变动后自动重启应用。</div>
+              <div class="field-hint">
+                监控目录内文件变动后自动重启应用。会自动忽略 node_modules、.git、dist、target
+                等依赖与构建产物目录，以及日志和编辑器临时文件。
+              </div>
             </el-form-item>
 
-            <el-form-item v-if="form.watch_restart" label="监控目录" class="span-2">
+            <el-form-item v-if="appType === 'Command' && form.watch_restart" label="监控目录" class="span-2">
               <div class="row-editor">
                 <div class="field-hint" v-if="form.watch_dirs.length === 0">
                   未指定目录时，将使用工作目录作为监控目录。
@@ -775,6 +790,11 @@ function handleClose() {
 
 :deep(.el-form-item) {
   margin-bottom: 14px;
+}
+
+// 校验提示是绝对定位在字段下方的，默认间距放不下，会和下一个字段的标题叠在一起
+:deep(.el-form-item.is-error) {
+  margin-bottom: 32px;
 }
 
 :deep(.el-form-item__label) {

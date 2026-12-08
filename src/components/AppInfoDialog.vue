@@ -38,16 +38,15 @@ async function fetchInfo(showLoading = false) {
       info.value = res.data
       errorMsg.value = ''
     } else {
-      // 应用被停止 / 删除等业务失败：停下轮询，界面直接展示原因
+      // 应用已停止 / 正在重启：展示原因，但轮询不能停——否则应用被自动重启拉起来之后，
+      // 弹窗会永远停在「应用未运行」。应用被删除时整行连同弹窗一起卸载，轮询在 onUnmounted 里清
       info.value = null
       errorMsg.value = res.msg || '获取运行信息失败'
-      stopTimer()
     }
   } catch (e) {
     console.error('获取运行信息失败', e)
     info.value = null
     errorMsg.value = '获取运行信息失败'
-    stopTimer()
   } finally {
     if (showLoading) loading.value = false
   }

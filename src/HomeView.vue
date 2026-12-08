@@ -8,7 +8,7 @@ import AppCard from './components/AppCard.vue'
 import AppListItem from './components/AppListItem.vue'
 import AppFormDialog from './components/AppFormDialog.vue'
 import ToolKit from './components/ToolKit.vue'
-import type { AppInstance, AppType, BatchStartResult, CommandResult, HealthInfo, SystemInfo } from './types/app'
+import type { AppInstance, AppType, BatchStartResult, BatchStopResult, CommandResult, HealthInfo, StartFailure, SystemInfo } from './types/app'
 
 const appVersion = __APP_VERSION__
 
@@ -238,14 +238,16 @@ async function refreshApps(manual = false) {
       const prevRunning = new Set(apps.value.filter(a => a.running).map(a => a.config.id))
       apps.value = res.data
       const nowRunning = new Set(apps.value.filter(a => a.running).map(a => a.config.id))
-      const exited = apps.value.filter(a => prevRunning.has(a.config.id) && !nowRunning.has(a.config.id))
+      // 只有带退出原因的才是异常退出。手动停止、批量关闭、重启中间态造成的
+      // 「运行中 → 已停止」后端不会写 exit_reason，不该再弹一条「进程退出通知」
+      // （后端的系统通知也是这个口径），否则自己点的停止反而被告知「进程退出了」
+      const exited = apps.value.filter(
+        a => prevRunning.has(a.config.id) && !nowRunning.has(a.config.id) && a.exit_reason
+      )
       // 窗口不可见时由后端发系统通知（见 Rust 侧 refresh_state），
       // 这里只在界面可见时提示，避免同一件事收到两条通知
       if (exited.length > 0 && !document.hidden) {
-        const details = exited.map(a => {
-          const reason = a.exit_reason ? ` (${a.exit_reason})` : ''
-          return `${a.config.name}${reason}`
-        }).join('\n')
+        const details = exited.map(a => `${a.config.name} (${a.exit_reason})`).join('\n')
         ElNotification({
           title: '进程退出通知',
           message: details,
@@ -385,7 +387,8 @@ async function handleRestart(id: string) {
 async function handleDelete(app: AppInstance) {
   try {
     await ElMessageBox.confirm(
-      `确定要删除应用「${app.config.name}」吗？`,
+      // 后端删除应用时会一并删除它的日志文件，确认前要让用户知道
+      `确定要删除应用「${app.config.name}」吗？它的日志文件会一并删除。`,
       '确认删除',
       { confirmButtonText: '确定', cancelButtonText: '取消', type: 'warning' }
     )
@@ -406,15 +409,15 @@ async function handleDelete(app: AppInstance) {
   }
 }
 
-/** 批量启动结果提示：有失败时逐个列出名称与原因，不再只报成功数 */
-function notifyBatchStartResult(result: BatchStartResult, action: string) {
-  if (result.failed.length === 0) {
-    ElMessage.success(`已${action} ${result.started.length} 个应用`)
+/** 批量启动 / 批量关闭的结果提示：有失败时逐个列出名称与原因，不再只报成功数 */
+function notifyBatchResult(done: string[], failed: StartFailure[], action: string) {
+  if (failed.length === 0) {
+    ElMessage.success(`已${action} ${done.length} 个应用`)
     return
   }
   ElNotification.warning({
-    title: `${action} ${result.started.length} 个，失败 ${result.failed.length} 个`,
-    message: result.failed.map(f => `${f.name}：${f.reason}`).join('；'),
+    title: `${action} ${done.length} 个，失败 ${failed.length} 个`,
+    message: failed.map(f => `${f.name}：${f.reason}`).join('；'),
     duration: 8000
   })
 }
@@ -425,7 +428,7 @@ async function handleStartAll() {
   try {
     const res = await invoke<CommandResult<BatchStartResult>>('start_all_apps')
     if (res.code === 0 && res.data) {
-      notifyBatchStartResult(res.data, '启动')
+      notifyBatchResult(res.data.started, res.data.failed, '启动')
       await refreshApps()
     } else {
       ElMessage.error(res.msg || '批量启动失败')
@@ -450,9 +453,10 @@ async function handleStopAll() {
   if (batchLoading.value) return
   batchLoading.value = 'stop'
   try {
-    const res = await invoke<CommandResult<string[]>>('stop_all_apps')
+    const res = await invoke<CommandResult<BatchStopResult>>('stop_all_apps')
     if (res.code === 0 && res.data) {
-      ElMessage.success(`已关闭 ${res.data.length} 个应用`)
+      // 终止失败的应用后端会保留运行状态，如实列出来，不能一律报"已全部关闭"
+      notifyBatchResult(res.data.stopped, res.data.failed, '关闭')
       await refreshApps()
     } else {
       ElMessage.error(res.msg || '批量关闭失败')
@@ -468,7 +472,7 @@ async function handleAutoStartApps() {
   try {
     const res = await invoke<CommandResult<BatchStartResult>>('start_auto_start_apps')
     if (res.code === 0 && res.data && (res.data.started.length > 0 || res.data.failed.length > 0)) {
-      notifyBatchStartResult(res.data, '自动启动')
+      notifyBatchResult(res.data.started, res.data.failed, '自动启动')
       await refreshApps()
     }
   } catch (e) {

@@ -1,10 +1,8 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { ref, computed } from 'vue'
 import { MoreFilled, Edit, Delete, VideoPlay, SwitchButton, CloseBold, Document, RefreshRight, Link, TrendCharts, CopyDocument, Loading, WarningFilled, CircleCheckFilled, Clock, FolderOpened, InfoFilled } from '@element-plus/icons-vue'
-import { ElMessage } from 'element-plus'
-import { openUrl } from '@tauri-apps/plugin-opener'
 import type { AppInstance, HealthInfo } from '../types/app'
-import { useAppStats } from '../composables/useAppStats'
+import { useAppDisplay, type DropPosition } from '../composables/useAppDisplay'
 import { openAppWorkDir } from '../utils/openWorkDir'
 import AppLogDialog from './AppLogDialog.vue'
 import AppInfoDialog from './AppInfoDialog.vue'
@@ -14,7 +12,7 @@ const props = defineProps<{
   app: AppInstance
   dragging?: boolean
   dropTarget?: boolean
-  dropPosition?: 'before' | 'after' | null
+  dropPosition?: DropPosition | null
   health?: HealthInfo | null
   pendingAction?: 'start' | 'stop' | 'restart' | null
 }>()
@@ -28,7 +26,7 @@ const emit = defineEmits<{
   delete: [app: AppInstance]
   dragstart: [id: string]
   dragend: []
-  dragenter: [id: string, position: 'before' | 'after']
+  dragenter: [id: string, position: DropPosition]
   drop: [id: string]
 }>()
 
@@ -36,80 +34,36 @@ const logVisible = ref(false)
 const monitorVisible = ref(false)
 const infoVisible = ref(false)
 
-const { isStaticServer, cpuText, memoryText, runningDuration, serverUrl, readyState } = useAppStats(
-  () => props.app
+const {
+  isStaticServer,
+  cpuText,
+  memoryText,
+  runningDuration,
+  serverUrl,
+  readyState,
+  appTypeText,
+  workDir,
+  workDirLabel,
+  statusDot,
+  nameTitle,
+  showHealth,
+  healthState,
+  healthTitle,
+  handleDragOver,
+  openInBrowser
+} = useAppDisplay(
+  () => props.app,
+  () => props.health,
+  (id, position) => emit('dragenter', id, position)
 )
 
-const appTypeText = computed(() => isStaticServer.value ? '静态' : '命令')
-
-const workDir = computed(() => (
-  isStaticServer.value
-    ? (props.app.config.static_server?.root_dir || '')
-    : (props.app.config.work_dir || '')
-).trim())
-
-const workDirLabel = computed(() => isStaticServer.value ? '打开文件目录' : '打开工作目录')
-
-const statusDot = computed(() => {
-  if (props.app.stopping) return 'closing'
-  if (!props.app.running) return 'stopped'
-  if (readyState.value === 'timeout') return 'notready'
-  if (readyState.value === 'pending') return 'starting'
-  return 'running'
-})
-
-const nameTitle = computed(() => {
-  const desc = props.app.config.description
-  return desc ? `${props.app.config.name} · ${desc}` : props.app.config.name
-})
-
-const showHealth = computed(() =>
-  props.app.running && props.app.config.health_check !== 'None'
-)
-
-const healthState = computed(() => {
-  if (!props.health || props.health.last_check_at === 0) return 'pending'
-  return props.health.healthy ? 'healthy' : 'unhealthy'
-})
-
-function formatClock(ts: number) {
-  return new Date(ts * 1000).toLocaleTimeString('zh-CN', { hour12: false })
-}
-
-const healthTitle = computed(() => {
-  const health = props.health
-  if (!health || health.last_check_at === 0) return '等待首次健康检查'
-  const parts = [health.healthy ? '健康' : `连续失败 ${health.consecutive_failures} 次`]
-  parts.push(`最近检查 ${formatClock(health.last_check_at)}`)
-  if (health.restarts_last_hour > 0) {
-    parts.push(`近 1 小时重启 ${health.restarts_last_hour} 次`)
-  }
-  return parts.join(' · ')
-})
-
+/** 卡片左侧强调色条使用的颜色 */
 const colorVar = computed(() => ({
   '--accent': props.app.config.color || 'var(--el-color-primary)'
 }))
 
-function handleDragOver(event: DragEvent) {
-  const el = event.currentTarget as HTMLElement
-  const rect = el.getBoundingClientRect()
-  const position = event.clientY < rect.top + rect.height / 2 ? 'before' : 'after'
-  emit('dragenter', props.app.config.id, position)
-}
-
 function handleStop() { emit('stop', props.app.config.id, false) }
 function handleForceStop() { emit('stop', props.app.config.id, true) }
-
-async function openInBrowser() {
-  const url = serverUrl.value
-  if (!url) return
-  try {
-    await openUrl(url)
-  } catch {
-    ElMessage.error('打开浏览器失败')
-  }
-}
 </script>
 
 <template>

@@ -30,6 +30,16 @@ fn get_hosts_path() -> String {
     }
 }
 
+/// 读取 hosts 文件正文。带 UTF-8 BOM 的文件里 BOM 会粘在首行行首：不清掉的话
+/// `#` 开头的首行不被当成注释，保存时整行丢失
+fn read_hosts_file(path: &str) -> Result<String, String> {
+    let content = fs::read_to_string(path).map_err(|e| format!("读取 hosts 文件失败: {}", e))?;
+    Ok(content
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&content)
+        .to_string())
+}
+
 #[tauri::command(async)]
 pub fn tool_read_hosts() -> Result<CommandResult<Vec<HostsEntry>>, String> {
     let path = get_hosts_path();
@@ -38,7 +48,7 @@ pub fn tool_read_hosts() -> Result<CommandResult<Vec<HostsEntry>>, String> {
         return Ok(CommandResult::success(vec![]));
     }
 
-    let content = fs::read_to_string(&path).map_err(|e| format!("读取 hosts 文件失败: {}", e))?;
+    let content = read_hosts_file(&path)?;
 
     let mut entries: Vec<HostsEntry> = Vec::new();
     for (i, line) in content.lines().enumerate() {
@@ -107,12 +117,108 @@ pub struct HostsEntryParams {
     pub enabled: bool,
 }
 
+/// 校验并规范化一条待写入的条目：去掉首尾空白，多个主机名之间统一成单个空格。
+///
+/// 条目是按 `"{ip} {host}"` 拼行的，里面夹一个换行就等于往系统文件里多写一行，
+/// 所以控制字符一律拒绝；IP 中间也不能有空白（那是两条记录挤在了一格输入里）
+fn normalize_hosts_entry(entry: &HostsEntryParams) -> Result<(String, String), String> {
+    if entry
+        .ip
+        .chars()
+        .chain(entry.host.chars())
+        .any(char::is_control)
+    {
+        return Err(format!(
+            "条目「{:?} {:?}」含有换行等控制字符，请检查输入",
+            entry.ip, entry.host
+        ));
+    }
+    let ip = entry.ip.trim();
+    let hosts: Vec<&str> = entry.host.split_whitespace().collect();
+    if ip.is_empty() || hosts.is_empty() {
+        return Err("IP 和主机名都不能为空".to_string());
+    }
+    if ip.split_whitespace().count() != 1 {
+        return Err(format!("IP 地址「{}」中间不能有空格", ip));
+    }
+    Ok((ip.to_string(), hosts.join(" ")))
+}
+
+/// 注释内容（`#` 之后的部分）与一条条目是否是同一行。
+///
+/// 两边都按空白切分再比：原文件常用制表符或多个空格对齐（Windows 自带的 hosts 就是），
+/// 而解析出的主机名是用单个空格重新拼接的，逐字符比较永远对不上
+fn is_same_entry(body: &str, ip: &str, host: &str) -> bool {
+    body.split_whitespace()
+        .eq(std::iter::once(ip).chain(host.split_whitespace()))
+}
+
+/// 按条目列表生成 hosts 文件全文：原有的注释与空行留在前面，其后是全部条目。
+///
+/// 被注释掉的条目（如 `# 127.0.0.1 example.com`）在界面上也是一条（禁用状态），
+/// 保存时由列表重新生成，原文件里对应的注释行必须被认出来摘掉，否则每保存一次就多一条重复
+fn build_hosts_content(original: &str, entries: &[(String, String, bool)]) -> String {
+    // 沿用原文件的换行风格：Windows 自带的 hosts 是 CRLF，不该因为保存一次全文变成 LF
+    let newline = if original.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+
+    let mut comment_lines: Vec<&str> = Vec::new();
+    for line in original.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            comment_lines.push(line);
+        } else if trimmed.starts_with('#') {
+            let body = trimmed.trim_start_matches('#');
+            let listed = entries
+                .iter()
+                .any(|(ip, host, _)| is_same_entry(body, ip, host));
+            if !listed {
+                comment_lines.push(line);
+            }
+        }
+    }
+
+    let mut new_content = String::new();
+    for line in &comment_lines {
+        new_content.push_str(line);
+        new_content.push_str(newline);
+    }
+
+    if !comment_lines.is_empty() {
+        new_content.push_str(newline);
+    }
+
+    for (ip, host, enabled) in entries {
+        if *enabled {
+            new_content.push_str(&format!("{} {}{}", ip, host, newline));
+        } else {
+            new_content.push_str(&format!("# {} {}{}", ip, host, newline));
+        }
+    }
+
+    new_content
+}
+
 #[tauri::command(async)]
 pub fn tool_write_hosts(params: WriteHostsParams) -> Result<CommandResult<String>, String> {
     let path = get_hosts_path();
 
+    // 条目先逐条校验并规范化：有一项不合法就整次不写，原文件不动
+    let entries: Vec<(String, String, bool)> = match params
+        .entries
+        .iter()
+        .map(|entry| normalize_hosts_entry(entry).map(|(ip, host)| (ip, host, entry.enabled)))
+        .collect()
+    {
+        Ok(entries) => entries,
+        Err(msg) => return Ok(CommandResult::error(msg)),
+    };
+
     let original = if std::path::Path::new(&path).exists() {
-        fs::read_to_string(&path).map_err(|e| format!("读取 hosts 文件失败: {}", e))?
+        read_hosts_file(&path)?
     } else {
         String::new()
     };
@@ -122,48 +228,7 @@ pub fn tool_write_hosts(params: WriteHostsParams) -> Result<CommandResult<String
         let _ = fs::write(&backup_path, &original);
     }
 
-    // 当前条目（含禁用）的键，用于剔除文件中对应的旧注释行，避免禁用条目重复累积
-    let managed_keys: Vec<(String, String)> = params
-        .entries
-        .iter()
-        .map(|e| (e.ip.clone(), e.host.clone()))
-        .collect();
-
-    let mut comment_lines: Vec<String> = Vec::new();
-    for line in original.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            comment_lines.push(line.to_string());
-        } else if trimmed.starts_with('#') {
-            let body = trimmed.trim_start_matches('#').trim();
-            let is_managed = managed_keys
-                .iter()
-                .any(|(ip, host)| body == format!("{} {}", ip, host));
-            if !is_managed {
-                comment_lines.push(line.to_string());
-            }
-        }
-    }
-
-    let mut new_content = String::new();
-
-    for comment in &comment_lines {
-        new_content.push_str(comment);
-        new_content.push('\n');
-    }
-
-    if !comment_lines.is_empty() {
-        new_content.push('\n');
-    }
-
-    for entry in &params.entries {
-        let line = if entry.enabled {
-            format!("{} {}\n", entry.ip, entry.host)
-        } else {
-            format!("# {} {}\n", entry.ip, entry.host)
-        };
-        new_content.push_str(&line);
-    }
+    let new_content = build_hosts_content(&original, &entries);
 
     fs::write(&path, new_content)
         .map_err(|e| format!("写入 hosts 文件失败: {}，可能需要管理员权限运行本程序", e))?;
@@ -175,6 +240,7 @@ pub fn tool_write_hosts(params: WriteHostsParams) -> Result<CommandResult<String
 pub fn tool_flush_dns() -> Result<CommandResult<String>, String> {
     #[cfg(target_os = "windows")]
     {
+        use crate::commands::decode_process_output;
         use std::os::windows::process::CommandExt;
         let output = Command::new("ipconfig")
             .args(["/flushdns"])
@@ -186,7 +252,7 @@ pub fn tool_flush_dns() -> Result<CommandResult<String>, String> {
                 if o.status.success() {
                     Ok(CommandResult::success("DNS 缓存已刷新".to_string()))
                 } else {
-                    let stderr = String::from_utf8_lossy(&o.stderr);
+                    let stderr = decode_process_output(&o.stderr);
                     Ok(CommandResult::error(format!("刷新 DNS 失败: {}", stderr)))
                 }
             }
@@ -399,6 +465,73 @@ Active Connections\n\
     }
 }
 
+#[cfg(test)]
+mod hosts_tests {
+    use super::{build_hosts_content, normalize_hosts_entry, HostsEntryParams};
+
+    fn entry(ip: &str, host: &str) -> HostsEntryParams {
+        HostsEntryParams {
+            ip: ip.to_string(),
+            host: host.to_string(),
+            enabled: false,
+        }
+    }
+
+    /// Windows 自带的 hosts 用制表符对齐。被注释的条目在界面上也是一条，保存时由列表重新生成：
+    /// 原文件里那一行必须被认出来摘掉——此前逐字符比较对不上，每保存一次就多一条重复
+    #[test]
+    fn tab_aligned_commented_entries_are_replaced_not_duplicated() {
+        let original = "# Copyright (c) Microsoft Corp.\r\n#\t127.0.0.1       localhost\r\n#\t::1             localhost\r\n10.0.0.1\tsrv1\tsrv2\r\n";
+        let entries = [
+            ("127.0.0.1".to_string(), "localhost".to_string(), false),
+            ("::1".to_string(), "localhost".to_string(), true),
+            ("10.0.0.1".to_string(), "srv1 srv2".to_string(), true),
+        ];
+
+        let content = build_hosts_content(original, &entries);
+
+        // 无关注释保留，换行风格沿用原文件的 CRLF
+        assert!(content.starts_with("# Copyright (c) Microsoft Corp.\r\n"));
+        assert!(content.contains("# 127.0.0.1 localhost\r\n"), "{content}");
+        assert!(content.contains("::1 localhost\r\n"), "{content}");
+        assert_eq!(content.matches("localhost").count(), 2, "{content}");
+        // 制表符写法的旧行不再留下，多个主机名规范成单空格分隔
+        assert!(content.contains("10.0.0.1 srv1 srv2\r\n"), "{content}");
+        assert_eq!(content.matches("srv1").count(), 1, "{content}");
+    }
+
+    /// 与列表无关的注释——包括长得像条目的——不能因为保存而丢失
+    #[test]
+    fn unrelated_comment_lines_are_kept() {
+        let original =
+            "# 102.54.94.97 rhino.acme.com # source server\n# plain note\n\n127.0.0.1 old\n";
+        let entries: Vec<(String, String, bool)> =
+            vec![("10.0.0.1".to_string(), "new".to_string(), true)];
+
+        let content = build_hosts_content(original, &entries);
+
+        assert_eq!(
+            content,
+            "# 102.54.94.97 rhino.acme.com # source server\n# plain note\n\n\n10.0.0.1 new\n"
+        );
+    }
+
+    /// 条目里夹一个换行等于往系统文件里多写一行，必须在写盘之前拦下；
+    /// 首尾空白与主机名之间的多余空格则顺手规范掉
+    #[test]
+    fn entries_are_normalized_and_line_injection_is_rejected() {
+        let (ip, host) = normalize_hosts_entry(&entry("  127.0.0.1 ", "  foo   bar ")).unwrap();
+        assert_eq!(ip, "127.0.0.1");
+        assert_eq!(host, "foo bar");
+
+        assert!(normalize_hosts_entry(&entry("127.0.0.1\n10.0.0.1", "evil")).is_err());
+        assert!(normalize_hosts_entry(&entry("127.0.0.1", "evil\n10.0.0.5 x")).is_err());
+        assert!(normalize_hosts_entry(&entry("127.0.0.1 10.0.0.2", "foo")).is_err());
+        assert!(normalize_hosts_entry(&entry("   ", "foo")).is_err());
+        assert!(normalize_hosts_entry(&entry("127.0.0.1", "  ")).is_err());
+    }
+}
+
 #[tauri::command(async)]
 pub fn tool_find_port(
     state: State<'_, AppState>,
@@ -440,6 +573,13 @@ pub fn tool_find_port(
 
 #[tauri::command(async)]
 pub fn tool_kill_pid(pid: u32) -> Result<CommandResult<String>, String> {
+    // 结束进程树是递归的，而且本程序一退出，Job Object 里由它启动的应用会全部随之结束：
+    // 对自身下手等于把 App-M 连同它管理的所有应用一起带走
+    if pid == std::process::id() {
+        return Ok(CommandResult::error(
+            "不能终止 App-M 自身的进程（会连带关闭由它启动的所有应用）".to_string(),
+        ));
+    }
     let killed = kill_tree(pid);
     if killed {
         Ok(CommandResult::success(format!("进程 {} 已终止", pid)))

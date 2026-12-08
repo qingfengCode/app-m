@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, watch, nextTick, onUnmounted } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { Delete, FolderOpened, Search, VideoPause, VideoPlay, CopyDocument, MoreFilled } from '@element-plus/icons-vue'
 import type { AppInstance, LogEntry, CommandResult } from '../types/app'
 
@@ -87,6 +87,16 @@ async function fetchLogs(showLoading = false) {
 
 async function handleClear() {
   if (!props.app) return
+  // 清空的是落盘的日志文件，无法恢复，先确认
+  try {
+    await ElMessageBox.confirm(
+      `确定要清空「${props.app.config.name}」的日志吗？日志文件会被清空，无法恢复。`,
+      '清空日志',
+      { confirmButtonText: '清空', cancelButtonText: '取消', type: 'warning' }
+    )
+  } catch {
+    return
+  }
   try {
     const res = await invoke<CommandResult<null>>('clear_app_logs', { id: props.app.config.id })
     if (res.code === 0) {

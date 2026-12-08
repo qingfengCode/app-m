@@ -86,7 +86,7 @@ export interface CommandResult<T> {
   msg: string
 }
 
-/** 批量启动中一个失败条目：哪个应用、为什么失败 */
+/** 批量操作（启动 / 关闭）中一个失败条目：哪个应用、为什么失败 */
 export interface StartFailure {
   name: string
   reason: string
@@ -95,6 +95,12 @@ export interface StartFailure {
 /** 批量启动（全部启动 / 随管理器启动）的结果汇总 */
 export interface BatchStartResult {
   started: string[]
+  failed: StartFailure[]
+}
+
+/** 批量关闭的结果汇总：终止失败的应用保留运行状态，不算进已关闭 */
+export interface BatchStopResult {
+  stopped: string[]
   failed: StartFailure[]
 }
 

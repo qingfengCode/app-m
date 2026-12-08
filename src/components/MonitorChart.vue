@@ -33,10 +33,21 @@ const emit = defineEmits<{
   'update:visible': [val: boolean]
 }>()
 
-const chartTabs: { key: TabKey; label: string }[] = [
-  { key: 'cpu', label: 'CPU' },
-  { key: 'mem', label: '内存' },
-  { key: 'net', label: '网络' }
+// 第三项是进程 I/O（系统的 ReadTransferCount / WriteTransferCount，含文件、网络与设备 I/O）。
+// IO 计数器分不出其中的网络部分，标成「网络」会误导排查，按实际口径叫 I/O。
+// 三个指标都是整棵进程树的合计，口径不直观，悬停时说明
+const chartTabs: { key: TabKey; label: string; hint: string }[] = [
+  {
+    key: 'cpu',
+    label: 'CPU',
+    hint: '整棵进程树的 CPU 占用合计。100% 表示占满一个核，多核机器上可以超过 100%'
+  },
+  { key: 'mem', label: '内存', hint: '整棵进程树的物理内存占用合计' },
+  {
+    key: 'net',
+    label: 'I/O',
+    hint: '整棵进程树的 I/O 读取 / 写入速率，包含文件、网络与设备 I/O，不只是网络流量'
+  }
 ]
 
 const timeRanges: { value: TimeRange; label: string }[] = [
@@ -229,9 +240,9 @@ function drawChart() {
     ctx.font = `11px ${font}`
     ctx.textAlign = 'right'
     ctx.fillStyle = palette.netIn
-    ctx.fillText('— 下行', W - padR, padT + 12)
+    ctx.fillText('— 读取', W - padR, padT + 12)
     ctx.fillStyle = palette.netOut
-    ctx.fillText('— 上行', W - padR, padT + 26)
+    ctx.fillText('— 写入', W - padR, padT + 26)
   }
 
   const timeLabels = timeRange.value === 600 ? 5 : 6
@@ -367,17 +378,17 @@ function handleClose() {
   >
     <div class="monitor-toolbar">
       <div class="segmented chart-tabs" role="tablist" aria-label="监控指标">
-        <button
-          v-for="tab in chartTabs"
-          :key="tab.key"
-          type="button"
-          :class="{ active: activeTab === tab.key }"
-          role="tab"
-          :aria-selected="activeTab === tab.key"
-          @click="selectTab(tab.key)"
-        >
-          {{ tab.label }}
-        </button>
+        <el-tooltip v-for="tab in chartTabs" :key="tab.key" :content="tab.hint" placement="top">
+          <button
+            type="button"
+            :class="{ active: activeTab === tab.key }"
+            role="tab"
+            :aria-selected="activeTab === tab.key"
+            @click="selectTab(tab.key)"
+          >
+            {{ tab.label }}
+          </button>
+        </el-tooltip>
       </div>
 
       <div class="toolbar-right">
@@ -420,8 +431,8 @@ function handleClose() {
           <span class="summary-item">最新内存 <b class="mem">{{ formatBytes(metrics[metrics.length - 1].mem) }}</b></span>
         </template>
         <template v-else>
-          <span class="summary-item">下行 <b class="in">{{ formatRate(metrics[metrics.length - 1].net_in) }}</b></span>
-          <span class="summary-item">上行 <b class="out">{{ formatRate(metrics[metrics.length - 1].net_out) }}</b></span>
+          <span class="summary-item">读取 <b class="in">{{ formatRate(metrics[metrics.length - 1].net_in) }}</b></span>
+          <span class="summary-item">写入 <b class="out">{{ formatRate(metrics[metrics.length - 1].net_out) }}</b></span>
         </template>
       </template>
       <span v-else class="summary-item muted">暂无采样数据</span>

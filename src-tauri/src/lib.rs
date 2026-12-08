@@ -18,9 +18,48 @@ fn show_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     }
 }
 
+/// 对外命令清单。正式运行时与端到端测试共用这一份：测试因此走的就是真实的注册路径。
+/// 这里漏掉一个命令，编译期发现不了，只会在前端调用时才报「命令不存在」
+fn register_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
+    builder.invoke_handler(tauri::generate_handler![
+        commands::load_apps,
+        commands::list_apps,
+        commands::add_app,
+        commands::update_app,
+        commands::delete_app,
+        commands::start_app,
+        commands::stop_app,
+        commands::restart_app,
+        commands::stop_all_apps,
+        commands::start_all_apps,
+        commands::start_auto_start_apps,
+        commands::update_sort_order,
+        commands::get_groups,
+        commands::export_config,
+        commands::import_config,
+        monitor::refresh_all,
+        monitor::get_health_states,
+        commands::get_app_logs,
+        commands::clear_app_logs,
+        commands::open_log_dir,
+        commands::open_app_work_dir,
+        commands::get_monitoring,
+        commands::toggle_monitoring,
+        commands::get_metrics,
+        commands::get_app_runtime_info,
+        commands::get_system_info,
+        tools::tool_find_process,
+        tools::tool_find_port,
+        tools::tool_kill_pid,
+        tools::tool_read_hosts,
+        tools::tool_write_hosts,
+        tools::tool_flush_dns,
+    ])
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -100,41 +139,9 @@ pub fn run() {
             monitor::start_monitor(app.handle().clone());
 
             Ok(())
-        })
-        .invoke_handler(tauri::generate_handler![
-            commands::load_apps,
-            commands::list_apps,
-            commands::add_app,
-            commands::update_app,
-            commands::delete_app,
-            commands::start_app,
-            commands::stop_app,
-            commands::restart_app,
-            commands::stop_all_apps,
-            commands::start_all_apps,
-            commands::start_auto_start_apps,
-            commands::update_sort_order,
-            commands::get_groups,
-            commands::export_config,
-            commands::import_config,
-            monitor::refresh_all,
-            monitor::get_health_states,
-            commands::get_app_logs,
-            commands::clear_app_logs,
-            commands::open_log_dir,
-            commands::open_app_work_dir,
-            commands::get_monitoring,
-            commands::toggle_monitoring,
-            commands::get_metrics,
-            commands::get_app_runtime_info,
-            commands::get_system_info,
-            tools::tool_find_process,
-            tools::tool_find_port,
-            tools::tool_kill_pid,
-            tools::tool_read_hosts,
-            tools::tool_write_hosts,
-            tools::tool_flush_dns,
-        ])
+        });
+
+    register_commands(builder)
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 // 关闭窗口时隐藏到系统托盘，应用继续在后台运行
