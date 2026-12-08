@@ -7,7 +7,7 @@
 use crate::commands::{
     is_awaiting_restart, is_os_helper_process, log_error, process_identity_matches, push_to_buffer,
     reset_instance_running_state, save_apps_to_disk, spawn_and_track_unlocked, start_file_watcher,
-    stop_for_restart, OldProcess, ProcessKey, CLOSE_TIMEOUT_SECS,
+    stop_file_watcher, stop_for_restart, OldProcess, ProcessKey, CLOSE_TIMEOUT_SECS,
 };
 use crate::models::{
     now_ts, AppInstance, AppState, AppType, CommandResult, HealthInfo, HealthState, MetricPoint,
@@ -1338,6 +1338,8 @@ async fn restart_app_internal<R: tauri::Runtime>(
     if stop_for_restart(state, id, true)? != OldProcess::Stopped {
         return Ok(false);
     }
+    // 旧运行的文件监控随之作废，拉起新进程后重新挂一个
+    stop_file_watcher(state, id);
     tokio::time::sleep(Duration::from_millis(500)).await;
     if !is_awaiting_restart(state, id) {
         return Ok(false);
@@ -2194,6 +2196,57 @@ mod refresh_flow_tests {
         std::fs::write(watch_dir.join("main.txt"), "changed again").unwrap();
         tokio::time::sleep(Duration::from_millis(2500)).await;
         assert!(!m.instance(&id).running, "手动停掉的应用不该被文件变更拉起");
+    }
+
+    /// 等到应用换成一棵新的进程树（包装进程不再是 `previous`）且确实在跑，返回新进程树
+    fn restarted_after(m: &Monitored, id: &str, previous: u32, what: &str) -> Tree {
+        wait_for(what, || {
+            let instance = m.instance(id);
+            instance.running
+                && instance
+                    .wrapper_pid
+                    .is_some_and(|pid| pid != previous && is_process_alive(pid))
+        });
+        let tree = Tree::of(&m.instance(id));
+        wait_for("新进程树在跑", || tree.alive());
+        tree
+    }
+
+    /// 文件变更触发的重启不能把文件监控一并摘掉：摘了的话「改动自动重启」每次启动后只生效一次，
+    /// 之后开关开着、改文件却再也没有反应
+    #[tokio::test]
+    async fn every_file_change_restarts_the_app_not_only_the_first_one() {
+        let m = Monitored::new("file_change_restarts_repeatedly");
+        let watch_dir = m.test.data_dir().join("watched");
+        std::fs::create_dir(&watch_dir).unwrap();
+        let mut params = command_app("连续重启", PING);
+        params.watch_restart = Some(true);
+        params.watch_dirs = Some(vec![watch_dir.to_string_lossy().into_owned()]);
+        let id = add_test_app(&m.test.state(), params);
+        let result = crate::commands::start_app(m.test.state(), m.test.handle(), id.clone())
+            .await
+            .expect("start_app 不该返回 Err");
+        assert_eq!(result.code, 0, "{}", result.msg);
+        let first = Tree::of(&m.instance(&id));
+
+        std::fs::write(watch_dir.join("first.txt"), "changed").unwrap();
+        let second = restarted_after(&m, &id, first.wrapper, "第一次文件变更后换上新进程");
+        wait_for("第一次重启的旧进程树结束", || first.gone());
+
+        std::fs::write(watch_dir.join("second.txt"), "changed again").unwrap();
+        let third = restarted_after(&m, &id, second.wrapper, "第二次文件变更后再次换上新进程");
+        assert_eq!(
+            m.log(&id)
+                .iter()
+                .filter(|line| *line == "文件变更自动重启成功")
+                .count(),
+            2,
+            "{:?}",
+            m.log(&id)
+        );
+
+        stop_app(m.test.state(), id.clone(), true).await.unwrap();
+        wait_for("关闭后进程树结束", || third.gone());
     }
 
     /// 应用自己退出之后文件监控还在：这时的文件变更没有可重启的对象，不能把它拉起

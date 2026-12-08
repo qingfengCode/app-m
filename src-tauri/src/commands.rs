@@ -345,11 +345,18 @@ fn pipe_output_to_log<R: std::io::Read + Send + 'static>(
 }
 
 fn build_command(instance: &AppInstance) -> Command {
-    let mut cmd = if cfg!(target_os = "windows") {
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        // 启动命令是一整条交给 cmd 解析的命令行，不是普通参数，必须原样拼进去。
+        // 按参数转义的话其中的引号会被改写成 `\"`：`node -e "console.log(1)"`
+        // 拿到的是带字面引号的字符串，什么都不输出
         let mut c = Command::new("cmd");
-        c.args(["/C", &instance.config.command]);
+        c.raw_arg("/C").raw_arg(&instance.config.command);
         c
-    } else {
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut cmd = {
         let mut c = Command::new("sh");
         c.args(["-c", &instance.config.command]);
         c
@@ -1339,6 +1346,38 @@ mod process_lifecycle_tests {
         stop(&spawned);
     }
 
+    /// 启动命令是一整条交给 cmd 解析的命令行，其中的引号必须原样到达程序。
+    /// 按普通参数转义时引号会被改写成 `\"`：`node -e "console.log(1)"` 拿到的是带字面引号的
+    /// 字符串，什么都不输出；`echo "a b"` 会把反斜杠一起打印出来
+    #[test]
+    fn quotes_in_the_command_reach_the_program_verbatim() {
+        let spawned = spawn("echo [\"a b\"] && ping -n 60 127.0.0.1 > nul", fresh_sink());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let lines = loop {
+            let lines: Vec<String> = spawned
+                .sink
+                .lock()
+                .unwrap()
+                .entries
+                .iter()
+                .map(|e| e.content.trim().to_string())
+                .collect();
+            if lines.iter().any(|line| line.starts_with('[')) {
+                break lines;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "命令的输出没有进入日志: {lines:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            lines.contains(&"[\"a b\"]".to_string()),
+            "引号应原样到达程序: {lines:?}"
+        );
+        stop(&spawned);
+    }
+
     /// 进程树里一个还活着的成员：身份加进程名
     #[derive(Debug)]
     struct Detached {
@@ -2023,6 +2062,26 @@ mod command_flow_tests {
         assert!(state.running_servers.lock().unwrap().is_empty());
     }
 
+    /// 「清空日志」清的也是落盘的文件：只清内存的话，下次启动回填的历史日志会让它看起来没生效
+    #[test]
+    fn clearing_logs_leaves_nothing_to_restore_next_time() {
+        let test = TestApp::new("clearing_logs");
+        let state = test.state();
+        let id = add_test_app(&state, command_app("清空日志", PING));
+        push_to_buffer(&state.log_buffers, &id, "info", "清空之前的一行");
+
+        let result =
+            clear_app_logs(state.clone(), id.clone()).expect("clear_app_logs 不该返回 Err");
+        assert_eq!(result.code, 0, "{}", result.msg);
+        assert!(log_lines(&state, &id).is_empty());
+
+        let path = state.log_file_path(&instance_of(&state, &id).config);
+        assert!(
+            crate::models::read_tail_entries(&path, MAX_LOGS).is_empty(),
+            "下次启动时不应再回填出清空之前的内容"
+        );
+    }
+
     /// 导出再导入的应用一律是「未运行、未在关闭」：stopping 是纯运行期状态，
     /// 跟着配置走的话，导入后它会永远停在「正在关闭」
     #[test]
@@ -2262,6 +2321,45 @@ mod command_flow_tests {
             .call("app_m_no_such_command", serde_json::json!({}))
             .expect_err("没注册的命令不能被调用成功");
         assert!(rejected.contains("not found"), "{rejected}");
+    }
+
+    /// 「随管理器启动」一个进程生命周期只跑一次。它由前端页面挂载时触发，而主窗口可能被重建
+    /// （WebView2 进程死亡后由监控任务自愈）：页面重新挂载时，用户已经手动停掉的自启动应用
+    /// 不能被再拉起来
+    #[tokio::test]
+    async fn auto_start_runs_once_per_manager_session() {
+        let ipc = Ipc::new("ipc_auto_start_once");
+        let state = ipc.test.state();
+        let id = ipc.add(serde_json::json!({
+            "name": "自启动",
+            "command": PING,
+            "auto_start": true
+        }));
+
+        let first = ipc.ok("start_auto_start_apps", serde_json::json!({}));
+        assert_eq!(
+            first["data"]["started"],
+            serde_json::json!(["自启动"]),
+            "{first}"
+        );
+        let started = instance_of(&state, &id);
+        let (wrapper, main) = (
+            started.wrapper_pid.expect("应记录包装进程"),
+            started.pid.expect("应记录主进程"),
+        );
+        stop_app(state.clone(), id.clone(), true)
+            .await
+            .expect("stop_app 不该返回 Err");
+        wait_for("手动关闭后进程树结束", || {
+            !is_process_alive(wrapper) && !is_process_alive(main)
+        });
+
+        let again = ipc.ok("start_auto_start_apps", serde_json::json!({}));
+        assert_eq!(again["data"]["started"], serde_json::json!([]), "{again}");
+        assert!(
+            !instance_of(&state, &id).running,
+            "手动停掉的不该因为页面重新挂载被再拉起来"
+        );
     }
 
     /// 批量启动与随管理器启动：命令应用和静态服务器都按配置的顺序启动，起不来的单独报告原因；
@@ -2795,6 +2893,11 @@ pub(crate) enum OldProcess {
 /// 旧进程终止失败时把实例原样写回并返回错误原因。三条重启路径此前都不看 `kill_child` 的返回值，
 /// 终止失败照样拉起新进程：新进程多半因端口被占起不来，旧进程则成了一棵没人管的进程树——
 /// 实例已被重置成「已停止」，界面上再没有入口能停掉它
+///
+/// 这里不动文件监控。文件变更触发的重启就是监控线程自己执行的：在它手里把 watcher 摘掉，
+/// 事件通道随之断开、线程退出，这次重启之后再改文件就没有任何反应了——「改动自动重启」
+/// 每次启动后只生效一次。需要作废监控的调用方（手动重启、健康检查重启）自己摘，
+/// 并在拉起新进程后重新挂一个
 pub(crate) fn stop_for_restart(
     state: &State<'_, AppState>,
     id: &str,
@@ -2829,7 +2932,6 @@ pub(crate) fn stop_for_restart(
         snapshot.main_key(),
     ) {
         state.children.lock().unwrap().remove(id);
-        stop_file_watcher(state, id);
         return Ok(OldProcess::Stopped);
     }
 
@@ -3010,6 +3112,9 @@ fn wait_until_quiet(rx: &mpsc::Receiver<Result<Event, notify::Error>>, quiet: Du
 }
 
 /// 文件变更后重启命令应用：关掉旧进程再拉起。
+///
+/// 这条路径由文件监控线程自己执行，所以重启期间监控必须留着（见 [`stop_for_restart`]），
+/// 否则这次重启就是它做的最后一件事。
 ///
 /// 返回 false 表示应用已被删除，监控线程应当退出
 fn restart_on_file_change(
@@ -3756,6 +3861,8 @@ pub async fn restart_app<R: tauri::Runtime>(
         // 旧进程没被确认终止时这里会报错，应用保持原样，不会拉起第二份
         match stop_for_restart(&state, &id, false) {
             Ok(OldProcess::Stopped) => {
+                // 旧运行的文件监控随之作废，拉起成功后 start_file_watcher 重新挂一个
+                stop_file_watcher(&state, &id);
                 push_to_buffer(&state.log_buffers, &id, "info", "重启：已关闭旧进程");
             }
             // 没在运行：重启一个已停止的应用等同于启动它
@@ -4593,6 +4700,20 @@ pub async fn start_auto_start_apps<R: tauri::Runtime>(
     state: State<'_, AppState>,
     app: AppHandle<R>,
 ) -> Result<CommandResult<BatchStartResult>, String> {
+    // 「随管理器启动」一个进程生命周期只跑一次。它由前端页面挂载时触发，而主窗口可能被重建
+    // （WebView2 进程死亡后的自愈）：页面重新挂载时，用户已经手动停掉的自启动应用
+    // 不是「随管理器启动」，不能再拉起来一遍
+    {
+        let mut done = state.auto_start_done.lock().unwrap();
+        if *done {
+            return Ok(CommandResult::success(BatchStartResult {
+                started: Vec::new(),
+                failed: Vec::new(),
+            }));
+        }
+        *done = true;
+    }
+
     // 先在锁内收集启动计划，锁在块结束时释放。
     // 计划必须携带 app_type / static_server 配置：表单对静态服务器也开放
     // 「随管理器启动」，此前只按命令进程启动会让空命令进程随即退出

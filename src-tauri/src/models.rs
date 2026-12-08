@@ -372,10 +372,28 @@ impl LogSink {
     pub fn clear(&mut self) {
         self.entries.clear();
         // 同时清空文件：否则重启时回填历史日志会让"清空"看起来没生效
-        if let Some(file) = self.file.as_mut() {
-            let _ = file.set_len(0);
-            self.file_size = 0;
-        }
+        let Some(path) = self.file_path.clone() else {
+            return;
+        };
+        // 平时持有的句柄是 append 模式打开的，只有 FILE_APPEND_DATA 权限：在它上面 set_len(0)
+        // 会被系统拒绝（拒绝访问），文件原样不动。必须先关掉句柄，再用 truncate 重新打开
+        self.file = None;
+        let truncated = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .is_ok();
+        // 截断失败（例如被别的程序占着）时退回追加模式，后续日志至少还能落盘
+        self.file = open_append(&path);
+        self.file_size = if truncated {
+            0
+        } else {
+            self.file
+                .as_ref()
+                .and_then(|f| f.metadata().ok())
+                .map(|m| m.len())
+                .unwrap_or(0)
+        };
     }
 }
 
@@ -459,6 +477,9 @@ pub struct AppState {
     pub children: Mutex<HashMap<String, Child>>,
     pub log_buffers: Mutex<HashMap<String, Arc<Mutex<LogSink>>>>,
     pub monitoring_enabled: Mutex<bool>,
+    /// 「随管理器启动」是否已经跑过。它由前端页面挂载时触发，而主窗口可能被重建
+    /// （WebView2 进程死亡后的自愈、页面重载），页面重新挂载会再触发一次
+    pub auto_start_done: Mutex<bool>,
     pub metrics: Mutex<HashMap<String, Vec<MetricPoint>>>,
     /// 每个应用上一次采集的 (时间戳, 读字节数, 写字节数)，用于计算网络速率
     pub net_io_prev: Mutex<HashMap<String, (i64, u64, u64)>>,
@@ -492,6 +513,7 @@ impl AppState {
             children: Mutex::new(HashMap::new()),
             log_buffers: Mutex::new(HashMap::new()),
             monitoring_enabled: Mutex::new(true),
+            auto_start_done: Mutex::new(false),
             metrics: Mutex::new(HashMap::new()),
             net_io_prev: Mutex::new(HashMap::new()),
             file_watchers: Mutex::new(HashMap::new()),
@@ -961,6 +983,33 @@ mod log_sink_tests {
         let restored = read_tail_entries(&path, MAX_LOGS);
         assert_eq!(restored.len(), 1);
         assert_eq!(restored[0].content, "合法行");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 清空要连文件一起清：只清内存的话，下次启动回填的历史日志会让"清空"看起来没生效；
+    /// 清空之后也要能接着写
+    #[test]
+    fn clear_empties_the_file_and_keeps_it_writable() {
+        let path = temp_path("clear");
+        let mut sink = LogSink::new(Vec::new(), Some(path.clone()));
+        sink.push("info", "清空之前");
+        sink.push("error", "清空之前的错误");
+
+        sink.clear();
+
+        assert!(sink.entries.is_empty());
+        assert_eq!(sink.file_size, 0);
+        assert_eq!(
+            std::fs::metadata(&path).expect("日志文件应仍存在").len(),
+            0,
+            "日志文件也应被清空"
+        );
+        sink.push("info", "清空之后");
+        drop(sink);
+
+        let restored = read_tail_entries(&path, MAX_LOGS);
+        assert_eq!(restored.len(), 1, "重启后回填的只剩清空之后写的");
+        assert_eq!(restored[0].content, "清空之后");
         let _ = std::fs::remove_file(&path);
     }
 

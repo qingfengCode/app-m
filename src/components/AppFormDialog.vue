@@ -185,14 +185,16 @@ const formRules = computed(() => ({
     message: '请输入静态文件目录',
     trigger: 'blur'
   }],
-  // 选了探测方式却没填目标时后端会拒绝，这里先给出可读提示
+  // 选了探测方式却没填目标时后端会拒绝，这里先给出可读提示。
+  // 探测配置只对命令应用有意义：静态服务器下这两个输入框根本不在页面上，
+  // 存量数据 /「复制为新增」带来的探测配置不能拿它们拦住保存（报错在看不见的字段上，没法改）
   ready_check_value: [{
-    required: form.value.ready_check !== 'None',
+    required: appType.value === 'Command' && form.value.ready_check !== 'None',
     message: '请填写就绪探测目标',
     trigger: 'blur'
   }],
   health_check_value: [{
-    required: form.value.health_check !== 'None',
+    required: appType.value === 'Command' && form.value.health_check !== 'None',
     message: '请填写健康检查目标',
     trigger: 'blur'
   }],

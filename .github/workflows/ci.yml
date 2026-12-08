@@ -42,3 +42,6 @@ jobs:
       - run: npm ci
       - name: 类型检查
         run: npm run lint
+      # 发版脚本的版本号计算有单测，npm run check 里有、CI 里此前漏了
+      - name: 脚本单测
+        run: npm run test:scripts

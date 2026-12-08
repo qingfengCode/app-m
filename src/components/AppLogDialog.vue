@@ -199,34 +199,38 @@ function ansiToHtml(text: string): string {
   let opened = 0
   html = html.replace(ANSI_SGR, (_m, codes: string) => {
     const nums = codes ? codes.split(';').map(Number) : [0]
-    if (nums.includes(0)) {
-      // 重置：关闭所有已打开的 span
-      const close = '</span>'.repeat(opened)
+    // 重置：关闭所有已打开的 span。它常和别的代码写在同一组里（`0;31` 表示「清掉原样式再变红」，
+    // 空参数按规范也等于 0），组里排在它后面的代码仍然有效，不能整组一起丢掉
+    let close = ''
+    let rest = nums
+    const resetAt = nums.indexOf(0)
+    if (resetAt !== -1) {
+      close = '</span>'.repeat(opened)
       opened = 0
-      return close
+      rest = nums.slice(resetAt + 1)
     }
     let style = ''
     let i = 0
-    while (i < nums.length) {
-      const n = nums[i]
+    while (i < rest.length) {
+      const n = rest[i]
       if (n === 1) style += 'font-weight:bold;'
       else if (n === 2) style += 'opacity:.65;'
       else if (n === 3) style += 'font-style:italic;'
       else if (n === 4) style += 'text-decoration:underline;'
       else if (n === 9) style += 'text-decoration:line-through;'
-      else if (n === 38 && nums[i + 1] === 5) { style += `color:${ansi256Color(nums[i + 2])};`; i += 2 }
-      else if (n === 38 && nums[i + 1] === 2) { style += `color:rgb(${nums[i + 2]},${nums[i + 3]},${nums[i + 4]});`; i += 4 }
-      else if (n === 48 && nums[i + 1] === 5) { style += `background-color:${ansi256Color(nums[i + 2])};`; i += 2 }
-      else if (n === 48 && nums[i + 1] === 2) { style += `background-color:rgb(${nums[i + 2]},${nums[i + 3]},${nums[i + 4]});`; i += 4 }
+      else if (n === 38 && rest[i + 1] === 5) { style += `color:${ansi256Color(rest[i + 2])};`; i += 2 }
+      else if (n === 38 && rest[i + 1] === 2) { style += `color:rgb(${rest[i + 2]},${rest[i + 3]},${rest[i + 4]});`; i += 4 }
+      else if (n === 48 && rest[i + 1] === 5) { style += `background-color:${ansi256Color(rest[i + 2])};`; i += 2 }
+      else if (n === 48 && rest[i + 1] === 2) { style += `background-color:rgb(${rest[i + 2]},${rest[i + 3]},${rest[i + 4]});`; i += 4 }
       else if (n >= 30 && n <= 37) style += `color:${ANSI_PALETTE[n - 30]};`
       else if (n >= 90 && n <= 97) style += `color:${ANSI_PALETTE[n - 90 + 8]};`
       else if (n >= 40 && n <= 47) style += `background-color:${ANSI_PALETTE[n - 40]};`
       else if (n >= 100 && n <= 107) style += `background-color:${ANSI_PALETTE[n - 100 + 8]};`
       i++
     }
-    if (!style) return ''
+    if (!style) return close
     opened++
-    return `<span style="${style}">`
+    return `${close}<span style="${style}">`
   })
   return html + '</span>'.repeat(opened)
 }
