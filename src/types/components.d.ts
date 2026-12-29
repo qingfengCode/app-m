@@ -12,6 +12,7 @@ export {}
 declare module 'vue' {
   export interface GlobalComponents {
     AppCard: typeof import('./../components/AppCard.vue')['default']
+    AppContextMenu: typeof import('./../components/AppContextMenu.vue')['default']
     AppFormDialog: typeof import('./../components/AppFormDialog.vue')['default']
     AppInfoDialog: typeof import('./../components/AppInfoDialog.vue')['default']
     AppListItem: typeof import('./../components/AppListItem.vue')['default']
@@ -39,6 +40,7 @@ declare module 'vue' {
     ElTabs: typeof import('element-plus/es')['ElTabs']
     ElTooltip: typeof import('element-plus/es')['ElTooltip']
     MonitorChart: typeof import('./../components/MonitorChart.vue')['default']
+    TerminalIcon: typeof import('./../components/TerminalIcon.vue')['default']
     ToolKit: typeof import('./../components/ToolKit.vue')['default']
   }
   export interface GlobalDirectives {

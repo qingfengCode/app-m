@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue'
-import { MoreFilled, Edit, Delete, VideoPlay, SwitchButton, CloseBold, Document, RefreshRight, Link, TrendCharts, CopyDocument, Loading, WarningFilled, CircleCheckFilled, Clock, FolderOpened, InfoFilled } from '@element-plus/icons-vue'
+import { MoreFilled, VideoPlay, SwitchButton, Document, Loading, WarningFilled, CircleCheckFilled, Clock } from '@element-plus/icons-vue'
 import type { AppInstance, HealthInfo } from '../types/app'
 import { useAppDisplay, type DropPosition } from '../composables/useAppDisplay'
-import { openAppWorkDir } from '../utils/openWorkDir'
+import { useAppMenu } from '../composables/useAppMenu'
+import AppContextMenu from './AppContextMenu.vue'
 import AppLogDialog from './AppLogDialog.vue'
 import AppInfoDialog from './AppInfoDialog.vue'
 import MonitorChart from './MonitorChart.vue'
@@ -67,12 +68,52 @@ const displayCommand = computed(() => {
 
 function handleStop() { emit('stop', props.app.config.id, false) }
 function handleForceStop() { emit('stop', props.app.config.id, true) }
+
+const rootRef = ref<HTMLElement | null>(null)
+const contextMenuRef = ref<InstanceType<typeof AppContextMenu> | null>(null)
+const contextMenuVisible = ref(false)
+
+const { menuItems } = useAppMenu(
+  () => props.app,
+  () => props.pendingAction,
+  { isStaticServer, serverUrl, workDir, workDirLabel, openInBrowser },
+  {
+    start: () => emit('start', props.app.config.id),
+    stop: (force) => { if (force) handleForceStop(); else handleStop() },
+    restart: () => emit('restart', props.app.config.id),
+    edit: () => emit('edit', props.app),
+    copy: () => emit('copy', props.app),
+    remove: () => emit('delete', props.app),
+    logs: () => { logVisible.value = true },
+    monitor: () => { monitorVisible.value = true },
+    info: () => { infoVisible.value = true }
+  }
+)
+
+function handleContextMenu(event: MouseEvent) {
+  event.preventDefault()
+  if (props.dragging) return
+  void contextMenuRef.value?.open(event.clientX, event.clientY)
+}
+
+function handleContextMenuKeydown(event: KeyboardEvent) {
+  if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return
+  event.preventDefault()
+  if (props.dragging) return
+  const rect = rootRef.value?.getBoundingClientRect()
+  if (rect) void contextMenuRef.value?.open(rect.left + 16, rect.top + 20)
+}
+
+function handleDropdownVisibleChange(open: boolean) {
+  if (open) contextMenuRef.value?.close(false)
+}
 </script>
 
 <template>
   <div
+    ref="rootRef"
     class="list-item"
-    :class="{ running: app.running, stopped: !app.running, dragging, 'drop-target': dropTarget, 'drop-before': dropPosition === 'before', 'drop-after': dropPosition === 'after' }"
+    :class="{ running: app.running, stopped: !app.running, dragging, 'context-open': contextMenuVisible, 'drop-target': dropTarget, 'drop-before': dropPosition === 'before', 'drop-after': dropPosition === 'after' }"
     :aria-busy="pendingAction ? 'true' : undefined"
     draggable="true"
     @dragstart="emit('dragstart', app.config.id)"
@@ -80,6 +121,8 @@ function handleForceStop() { emit('stop', props.app.config.id, true) }
     @dragenter.prevent="handleDragOver"
     @dragover.prevent="handleDragOver"
     @drop.prevent.stop="emit('drop', app.config.id)"
+    @contextmenu.prevent.stop="handleContextMenu"
+    @keydown="handleContextMenuKeydown"
   >
     <span class="dot" :class="statusDot" />
 
@@ -148,38 +191,22 @@ function handleForceStop() { emit('stop', props.app.config.id, true) }
         <el-icon><Document /></el-icon>
       </button>
 
-      <el-dropdown v-if="!pendingAction" trigger="click" size="small">
+      <el-dropdown trigger="click" size="small" @visible-change="handleDropdownVisibleChange">
         <button type="button" class="btn ghost" title="更多操作" aria-label="更多操作">
           <el-icon><MoreFilled /></el-icon>
         </button>
         <template #dropdown>
           <el-dropdown-menu>
-            <el-dropdown-item v-if="serverUrl && app.running" @click="openInBrowser">
-              <el-icon><Link /></el-icon> 打开
-            </el-dropdown-item>
-            <el-dropdown-item v-if="workDir" @click="openAppWorkDir(app.config.id)">
-              <el-icon><FolderOpened /></el-icon> {{ workDirLabel }}
-            </el-dropdown-item>
-            <el-dropdown-item v-if="app.running && app.config.app_type === 'Command'" @click="monitorVisible = true">
-              <el-icon><TrendCharts /></el-icon> 监控
-            </el-dropdown-item>
-            <el-dropdown-item v-if="app.running" @click="infoVisible = true">
-              <el-icon><InfoFilled /></el-icon> 运行信息
-            </el-dropdown-item>
-            <el-dropdown-item v-if="app.running" @click="emit('restart', app.config.id)">
-              <el-icon><RefreshRight /></el-icon> 重启
-            </el-dropdown-item>
-            <el-dropdown-item v-if="app.running && !isStaticServer" divided @click="handleForceStop">
-              <el-icon><CloseBold /></el-icon> 强制关闭
-            </el-dropdown-item>
-            <el-dropdown-item divided @click="emit('copy', app)">
-              <el-icon><CopyDocument /></el-icon> 复制
-            </el-dropdown-item>
-            <el-dropdown-item :disabled="app.running" @click="emit('edit', app)">
-              <el-icon><Edit /></el-icon> 编辑
-            </el-dropdown-item>
-            <el-dropdown-item :disabled="app.running" divided @click="emit('delete', app)">
-              <el-icon><Delete /></el-icon> 删除
+            <el-dropdown-item
+              v-for="item in menuItems"
+              :key="item.key"
+              :divided="item.divided"
+              :disabled="item.disabled"
+              :class="{ 'danger-menu-item': item.danger }"
+              :title="item.title"
+              @click="item.action"
+            >
+              <el-icon v-if="item.icon"><component :is="item.icon" /></el-icon> {{ item.label }}
             </el-dropdown-item>
           </el-dropdown-menu>
         </template>
@@ -187,6 +214,12 @@ function handleForceStop() { emit('stop', props.app.config.id, true) }
     </div>
   </div>
 
+  <AppContextMenu
+    ref="contextMenuRef"
+    v-model:visible="contextMenuVisible"
+    :items="menuItems"
+    :aria-label="`${app.config.name} 操作菜单`"
+  />
   <AppLogDialog v-model:visible="logVisible" :app="app" />
   <AppInfoDialog v-model:visible="infoVisible" :app="app" />
   <MonitorChart v-model:visible="monitorVisible" :app-id="app.config.id" :app-name="app.config.name" />
@@ -213,6 +246,12 @@ function handleForceStop() { emit('stop', props.app.config.id, true) }
 
   &:active {
     cursor: grabbing;
+  }
+
+  &.context-open {
+    background: var(--surface-2);
+    border-color: var(--el-color-primary);
+    box-shadow: 0 0 0 2px var(--el-color-primary-light-8);
   }
 
   &.dragging {
@@ -449,6 +488,15 @@ function handleForceStop() { emit('stop', props.app.config.id, true) }
     width: 26px;
     padding: 0;
   }
+}
+
+.danger-menu-item:not(.is-disabled),
+.danger-menu-item:not(.is-disabled):hover {
+  color: var(--el-color-danger);
+}
+
+.danger-menu-item:not(.is-disabled):hover {
+  background-color: var(--el-color-danger-light-9);
 }
 
 @media (max-width: 1000px) {

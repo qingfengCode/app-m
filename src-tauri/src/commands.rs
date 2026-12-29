@@ -29,7 +29,7 @@ use notify::{
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -2323,6 +2323,35 @@ mod command_flow_tests {
         assert!(rejected.contains("not found"), "{rejected}");
     }
 
+    /// 调起命令行走真实 IPC 注册与参数分发；失败分支不弹窗，留给测试覆盖参数名和目录错误
+    #[test]
+    fn open_app_terminal_validates_ipc_calls_without_spawning() {
+        let ipc = Ipc::new("ipc_open_app_terminal");
+
+        let missing_app = ipc
+            .call(
+                "open_app_terminal",
+                serde_json::json!({ "id": "missing-id" }),
+            )
+            .expect("open_app_terminal 应已注册");
+        assert_eq!(missing_app["code"], -1);
+        assert_eq!(missing_app["msg"], "应用不存在");
+
+        let no_dir = ipc.add(serde_json::json!({
+            "name": "无目录终端", "command": PING
+        }));
+        let missing_dir = ipc
+            .call("open_app_terminal", serde_json::json!({ "id": no_dir }))
+            .expect("参数名正确时应进入业务校验");
+        assert_eq!(missing_dir["code"], -1);
+        assert_eq!(missing_dir["msg"], "该应用尚未配置工作目录");
+
+        let rejected = ipc
+            .call("open_app_terminal", serde_json::json!({ "appId": no_dir }))
+            .expect_err("错误参数名必须被分发层拒绝");
+        assert!(rejected.contains("invalid args"), "{rejected}");
+    }
+
     /// 「随管理器启动」一个进程生命周期只跑一次。它由前端页面挂载时触发，而主窗口可能被重建
     /// （WebView2 进程死亡后由监控任务自愈）：页面重新挂载时，用户已经手动停掉的自启动应用
     /// 不能被再拉起来
@@ -4363,6 +4392,34 @@ pub fn open_log_dir(
     Ok(CommandResult::success(path_str))
 }
 
+/// 命令应用取工作目录，静态服务器取文件根目录
+pub(crate) fn configured_work_dir(config: &AppConfig) -> String {
+    match config.app_type {
+        AppType::StaticServer => config
+            .static_server
+            .as_ref()
+            .map(|server| server.root_dir.clone())
+            .unwrap_or_default(),
+        AppType::Command => config.work_dir.clone().unwrap_or_default(),
+    }
+}
+
+/// 打开工作目录与调起命令行共用同一套目录校验和错误文案
+pub(crate) fn validate_work_dir(dir: &str) -> Result<PathBuf, String> {
+    let dir = dir.trim();
+    if dir.is_empty() {
+        return Err("该应用尚未配置工作目录".to_string());
+    }
+    let path = Path::new(dir);
+    if !path.exists() {
+        return Err(format!("工作目录不存在: {}", dir));
+    }
+    if !path.is_dir() {
+        return Err(format!("工作目录不是文件夹: {}", dir));
+    }
+    std::path::absolute(path).map_err(|e| format!("无法解析工作目录路径 {}: {}", dir, e))
+}
+
 /// 打开应用配置的工作目录（静态服务器使用文件根目录）。
 /// 路径完全来自后端配置，前端只传应用 id，避免把任意路径交给文件管理器。
 #[tauri::command(async)]
@@ -4370,38 +4427,24 @@ pub fn open_app_work_dir(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<CommandResult<String>, String> {
-    let dir = {
+    let config = {
         let apps = state.apps.lock().unwrap();
         let Some(instance) = apps.get(&id) else {
             return Ok(CommandResult::error("应用不存在"));
         };
-        match instance.config.app_type {
-            AppType::StaticServer => instance
-                .config
-                .static_server
-                .as_ref()
-                .map(|server| server.root_dir.clone())
-                .unwrap_or_default(),
-            AppType::Command => instance.config.work_dir.clone().unwrap_or_default(),
-        }
+        instance.config.clone()
     };
-    let dir = dir.trim();
-    if dir.is_empty() {
-        return Ok(CommandResult::error("该应用尚未配置工作目录"));
-    }
-    let path = Path::new(dir);
-    if !path.exists() {
-        return Ok(CommandResult::error(format!("工作目录不存在: {}", dir)));
-    }
-    if !path.is_dir() {
-        return Ok(CommandResult::error(format!("工作目录不是文件夹: {}", dir)));
-    }
+    let path = match validate_work_dir(&configured_work_dir(&config)) {
+        Ok(path) => path,
+        Err(msg) => return Ok(CommandResult::error(msg)),
+    };
+    let dir = path.to_string_lossy().to_string();
 
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         Command::new("explorer")
-            .arg(path)
+            .arg(&path)
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| format!("打开工作目录失败: {}", e))?;
@@ -4409,19 +4452,19 @@ pub fn open_app_work_dir(
     #[cfg(target_os = "macos")]
     {
         Command::new("open")
-            .arg(path)
+            .arg(&path)
             .spawn()
             .map_err(|e| format!("打开工作目录失败: {}", e))?;
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         Command::new("xdg-open")
-            .arg(path)
+            .arg(&path)
             .spawn()
             .map_err(|e| format!("打开工作目录失败: {}", e))?;
     }
 
-    Ok(CommandResult::success(dir.to_string()))
+    Ok(CommandResult::success(dir))
 }
 
 #[tauri::command(async)]

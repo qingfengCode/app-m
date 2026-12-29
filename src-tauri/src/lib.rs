@@ -3,6 +3,7 @@ mod job_object;
 mod models;
 mod monitor;
 mod static_server;
+mod terminal;
 mod tools;
 
 use models::AppState;
@@ -43,6 +44,7 @@ fn register_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Bu
         commands::clear_app_logs,
         commands::open_log_dir,
         commands::open_app_work_dir,
+        terminal::open_app_terminal,
         commands::get_monitoring,
         commands::toggle_monitoring,
         commands::get_metrics,
